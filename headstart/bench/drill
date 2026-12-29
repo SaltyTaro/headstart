@@ -1,0 +1,111 @@
+#!/bin/bash
+# Breaks something while a machine runs and most of its memory is still on its way from the bucket, and then reads every
+# page of that memory.
+#   drill GIB:MIB [WHAT...]     each in a wake of its own; all of them unless some are named:
+#     storage      the storage server is killed (systemd starts it again)
+#     worker       the worker is killed
+#     both         both are, at once
+#     away         the storage server is stopped, and started again ten seconds later
+#     bucket       the bucket turns away one request in 20 and breaks off one in 50
+#     hibernate    the machine is hibernated again, and woken again
+#     capture      the machine is captured, and a second one started from that
+# It is broken 0.2 s after the machine began to write, or MOMENT s after.
+# One line for each is added to $HEADSTART_WORK/drills.tsv, or to the file DRILLS.
+. "$(dirname "$0")/lib.sh"
+[ $# -ge 1 ] || { sed -n '2,/^\. /p' "$0" | sed -n 's/^# \{0,1\}//p' >&2; exit 2; }
+gib=${1%:*} mib=${1#*:}
+shift
+[ $# -gt 0 ] || set -- storage worker both away bucket hibernate capture
+"$here/use" ours || exit 1
+results=${DRILLS:-$work/drills.tsv}
+moment=${MOMENT:-0.2}
+[ -e "$results" ] || row what first_command_s came_of_it wrong_pages broken_after_s >"$results"
+failed=0
+# However this ends, the bucket is left as it was.
+case " $* " in *" bucket "*) trap '"$here/bucket" say >/dev/null 2>&1' EXIT ;; esac
+# Has the program in the machine write $1 pages all over its memory anew, and keeps count of all it ever wrote so.
+rewritten=0
+rewrites() {
+    local count
+    count=$(ask "$machine" write "$1" | jq -r '.rewritten // empty' 2>/dev/null)
+    rewritten=${count:-$rewritten}
+}
+# Reads every page of machine $1's memory and writes down what came of it. Memory that is older as a whole would be right in
+# itself: its pages have to show as many writes as were counted.
+checked() {
+    local answer wrong shows
+    answer=$(WITHIN=600 ask "$1" check)
+    wrong=$(jq -r '.wrong // empty' <<<"$answer" 2>/dev/null)
+    shows=$(jq -r '.rewritten // 0' <<<"$answer" 2>/dev/null)
+    [ "${shows:-0}" -ge "$rewritten" ] || wrong="older ones"
+    [ "$wrong" = 0 ] || failed=$((failed + 1))
+    say "$what: $came; ${wrong:-no answer about its} pages wrong, every page read after $(since "$at") s"
+    row "$said" "$first" "$came" "${wrong:-no answer}" "$moment" >>"$results"
+}
+machine_with "$gib" "$mib"
+for what in "$@"; do
+    # So that each sleep leaves a layer that hides pages of those under it.
+    rewrites "${REWRITE:-20000}"
+    hibernated "$machine"
+    sleep 1
+    has_room "$gib"
+    at=$(now)
+    v machine wake "$machine" >/dev/null || die "machine $machine is not woken"
+    answers "$machine"
+    first=$(since "$at")
+    # It writes from now on, while most of its memory lacks: what it writes has to stay as well.
+    ask "$machine" write 200 >/dev/null 2>&1 &
+    sleep "$moment"
+    came="it ran on"
+    case $what in
+    # The programs alone: the machines' vmms run in the worker's unit, and outlive it.
+    storage) said="Storage server killed"; sudo systemctl kill --kill-whom=main -s KILL virtax-storage ;;
+    worker) said="Worker killed"; sudo systemctl kill --kill-whom=main -s KILL virtax-worker ;;
+    both) said="Both killed"; sudo systemctl kill --kill-whom=main -s KILL virtax-storage virtax-worker ;;
+    away)
+        said="Storage server gone for 10 s"
+        sudo systemctl stop virtax-storage
+        sleep 10
+        sudo systemctl start virtax-storage ;;
+    bucket)
+        said="Bucket turns away 1 request in 20 and breaks off 1 in 50"
+        # One on another machine takes no settings from here, and Amazon's none at all.
+        [ ! -s "$real" ] && "$here/bucket" say slow-down=50 reset=20 >/dev/null 2>&1 || { say "bucket: left out, as this one cannot be told to"; continue; } ;;
+    hibernate)
+        said="Hibernated again at once"
+        hibernated "$machine"
+        has_room "$gib"
+        v machine wake "$machine" >/dev/null || die "machine $machine is not woken again"
+        came="it woke with all of its memory" ;;
+    capture)
+        said="Captured, and a second machine started from that: the second one"
+        point=$(j machine capture "$machine" --name drill | jq -r .id)
+        v point wait "$point" >/dev/null || die "the capture $point is not ready"
+        disk=$(j point get "$point" | jq -r '.disks[0].disk // .disks[0].id // .disks[0]')
+        copy=$(j disk copy "$disk" --name drill | jq -r .id)
+        v disk wait "$copy" >/dev/null || die "the copy of its disk is not ready"
+        net=$(j point get "$point" | jq -r '.shape.devices[] | select(.kind == "net") | .network')
+        has_room "$gib"
+        second=$(j machine create "$copy" --point "$point" --name drill --net "eth0=$net" | jq -r '.id // empty')
+        [ -n "$second" ] || die "no second machine is made from the capture"
+        answers "$second"
+        came="it has all of the memory"
+        checked "$second"
+        removed "$second"
+        v point remove "$point" >/dev/null
+        said="The one that was captured"
+        came="it ran on" ;;
+    *) die "no such thing to break: $what" ;;
+    esac
+    wait
+    answers "$machine"
+    checked "$machine"
+    [ "$what" != bucket ] || "$here/bucket" say >/dev/null
+    hibernated "$machine"
+    has_room "$gib"
+    v machine wake "$machine" >/dev/null
+    answers "$machine"
+done
+removed "$machine"
+say "$failed of $# went wrong"
+[ "$failed" = 0 ]

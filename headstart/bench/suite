@@ -1,0 +1,28 @@
+#!/bin/bash
+# Runs all tests of packages of virtax's. Some of its own depend on how busy the machine is, and fail now and then beside the
+# others, on the release as it is too: whatever fails is run again alone, three times, and has to pass each time.
+#   suite PACKAGE... [-- ARGUMENT...]     the arguments are cargo's: --test engine
+set -uo pipefail
+cd "$(dirname "$0")/../.." || exit 1
+packages=()
+while [ $# -gt 0 ] && [ "$1" != -- ]; do packages+=(-p "$1"); shift; done
+[ $# -eq 0 ] || shift
+[ ${#packages[@]} -gt 0 ] || { sed -n '2,/^set /p' "$0" | sed -n 's/^# \{0,1\}//p' >&2; exit 2; }
+said=$(mktemp)
+trap 'rm -f "$said"' EXIT
+cargo test "${packages[@]}" "$@" --no-fail-fast 2>&1 | tee "$said" | grep --line-buffered -vE "^test .* \.\.\. (ok|ignored.*)$"
+ended=${PIPESTATUS[0]}
+counted() { awk -v what="$1" '/^test result/ { for (i = 2; i <= NF; i++) if ($i ~ "^" what) n += $(i - 1) } END { print n + 0 }' "$said"; }
+echo "== $(counted passed) passed, $(counted failed) failed, $(counted ignored) are not run unless asked for"
+[ "$ended" != 0 ] || exit 0
+mapfile -t failed < <(sed -n 's/^test \(.*\) \.\.\. FAILED$/\1/p' "$said" | sort -u)
+[ ${#failed[@]} -gt 0 ] || { echo "== no test failed, and yet it ended with $ended"; exit 1; }
+left=0
+for test in "${failed[@]}"; do
+    alone=0
+    for _ in 1 2 3; do cargo test -q "${packages[@]}" "$@" -- --exact "$test" >"$said" 2>&1 && alone=$((alone + 1)); done
+    echo "== $test: passed $alone of 3 times alone"
+    [ "$alone" = 3 ] || { left=$((left + 1)); grep -A 12 "^---- " "$said"; }
+done
+echo "== $left of ${#failed[@]} fail alone too"
+[ "$left" = 0 ]

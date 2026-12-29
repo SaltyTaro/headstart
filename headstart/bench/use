@@ -1,0 +1,52 @@
+#!/bin/bash
+# Puts Headstart's worker program and host module in place of the release's, or the release's back. Everything else of the
+# cluster stays as virtax's installer made it: control node, ingress node, guest, settings.
+#   use stock|ours
+. "$(dirname "$0")/lib.sh"
+which=${1:-}
+case "$which" in stock | ours) ;; *) sed -n '2,/^\. /p' "$0" | sed -n 's/^# \{0,1\}//p' >&2; exit 2 ;; esac
+made_here || die "there is no cluster here: 'headstart/bench/cluster up' makes one"
+program=/usr/local/bin/virtax-worker
+# The release's, kept aside before anything is put in their place. Its module may lie packed, as the kernel's own do.
+kept=$work/stock
+if [ ! -e "$kept/virtax-worker" ]; then
+    mkdir -p "$kept"
+    modinfo -n virtax_host >"$kept/module.at" || die "the host module is not installed"
+    sudo cp "$(cat "$kept/module.at")" "$kept/module" && sudo cp "$program" "$kept/virtax-worker" || die "the release's files are not kept"
+fi
+stock_at=$(cat "$kept/module.at")
+ours_at=${stock_at%.ko*}.ko
+
+if [ "$which" = ours ]; then
+    source=$(tail -1 "$work/ours/module.source" 2>/dev/null) || die "Headstart is not built: headstart/bench/build does that"
+    made=$work/ours/module-$(uname -r)
+    if [ "$(cat "$made/source" 2>/dev/null)" != "$source" ]; then
+        rm -rf "$made" && mkdir -p "$made"
+        dpkg-deb -x "$work"/ours/virtax-host-dkms_*_all.deb "$made" || die "the module's package does not unpack"
+        # The package has a tree of its own for arm64.
+        tree=$(echo "$made"/usr/src/virtax-host-*)
+        [ "$architecture" = x86-64 ] || tree+=/arm64
+        quietly kbuild make -C "$tree" KERNELDIR="/lib/modules/$(uname -r)/build"
+        cp "$tree/virtax_host.ko" "$made/module" && echo "$source" >"$made/source"
+    fi
+    new_module=$made/module at=$ours_at new_program=$work/ours/virtax-worker
+else
+    new_module=$kept/module at=$stock_at new_program=$kept/virtax-worker
+fi
+if sudo cmp -s "$new_module" "$at" && sudo cmp -s "$new_program" "$program"; then say "$which is in place"; exit 0; fi
+
+# Machines that run would lose their memory with their processes, which the module is in use by: they hibernate first.
+for machine in $(j machine list | jq -r '.machines[]? | select(.phase == "running") | .id'); do hibernated "$machine"; done
+sudo systemctl stop virtax-worker virtax-storage
+sudo pkill -x virtax-vmm
+for _ in $(seq 100); do pgrep -x virtax-vmm >/dev/null || break; sleep 0.05; done
+sudo rmmod virtax_host || die "the host module is still in use"
+sudo rm -f "$stock_at" "$ours_at"
+sudo cp "$new_module" "$at"
+sudo depmod
+sudo install -m 755 "$new_program" "$program"
+sudo modprobe virtax_host || die "the host module does not load: $(sudo dmesg | tail -3)"
+sudo systemctl start virtax-storage virtax-worker
+for _ in $(seq 100); do both_run && break; sleep 0.1; done
+both_run || die "the worker does not start: $(sudo journalctl -u virtax-worker -n 5 --no-pager -o cat)"
+say "$which is in place: module $(modinfo -F virtax_source virtax_host | cut -c1-12), program $(sha256sum "$program" | cut -c1-12)"

@@ -1,0 +1,17 @@
+A fault maps the pages near its own that are in memory, also those of a layer below one that will have them.
+Found by schedules::
+
+--- a/worker/kernel/zig/fault.zig
++++ b/worker/kernel/zig/fault.zig
+@@ -90,9 +90,8 @@
+         const layer = chain.layers[level];
+         switch (layer.has(index)) {
+             .page => |page| return page,
+-            // What a layer below has is not what the machine sees there.
+-            .away, .to_come => return null,
+-            .nothing => {},
++            .away => return null,
++            .to_come, .nothing => {},
+         }
+         if (layer.origin == .file and !kernel.store.isAbsent(layer.store, index)) return null;
+     }

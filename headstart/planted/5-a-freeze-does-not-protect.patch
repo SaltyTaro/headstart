@@ -1,0 +1,13 @@
+A freeze leaves the pages writable: what the machine writes next lands in the layer just frozen.
+Found by schedules::
+
+--- a/worker/kernel/zig/freeze.zig
++++ b/worker/kernel/zig/freeze.zig
+@@ -22,7 +22,6 @@
+     waitForFaults(frozen);
+     retire(old);
+     kernel.hooks.holdFreezeProtect();
+-    protectAll(frozen);
+ }
+ 
+ pub fn retire(chain: *Chain) void {

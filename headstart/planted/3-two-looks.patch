@@ -1,0 +1,16 @@
+Whether a page is in memory and whether it is put away are two looks, as in virtax 0.1.20 (#2225): brought back in between it is in neither.
+Found by together::
+
+--- a/worker/kernel/zig/kernel.zig
++++ b/worker/kernel/zig/kernel.zig
+@@ -127,8 +127,8 @@
+ 
+     /// As `look`, its two answers in one.
+     pub fn find(of: *Store, index: u64) Found {
+-        var put_away: u64 = 0;
+-        if (virtax_store_look(of, index, &put_away)) |found| return .{ .page = found };
++        if (virtax_store_get(of, index)) |found| return .{ .page = found };
++        const put_away = virtax_store_entry(of, index);
+         return if (put_away != 0) .{ .away = put_away } else .nothing;
+     }
+     pub const putAway = virtax_store_put_away;

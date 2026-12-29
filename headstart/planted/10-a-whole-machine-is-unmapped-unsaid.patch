@@ -1,0 +1,15 @@
+All of a machine's memory is unmapped at once, and a fault beside it is not told: it takes a page for unmapped that a processor still sees.
+Found by trail::what_is_written
+
+--- a/worker/kernel/zig/Region.zig
++++ b/worker/kernel/zig/Region.zig
+@@ -158,7 +158,8 @@
+ /// more may be, for a while: processors are told to forget their mappings of
+ /// all that is unmapped at once only at the end.
+ pub fn isSeen(region: *const Region, page: *kernel.Page) bool {
+-    return kernel.page.isMapped(page) or kernel.parallel.loadedAfter(&region.unmapping) != 0;
++    _ = region;
++    return kernel.page.isMapped(page);
+ }
+ 
+ /// Held while pages are laid into the region without the module's lock: a

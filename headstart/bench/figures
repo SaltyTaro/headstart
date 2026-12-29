@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""Draws the README's figures from what `wakes` and `cache` measured, each for a light page and a dark one.
+
+  figures WAKES.CSV CACHE.CSV DIRECTORY     writes first-command, one-wake and cache there, each -light.svg and -dark.svg
+
+one-wake plays in real time, again and again; where nothing moves, by the reader's wish or for want of it, it shows the end.
+"""
+import collections
+import csv
+import pathlib
+import re
+import statistics
+import sys
+
+INK = {
+    "light": dict(first="#191919", second="#666666", grid="#e7e7e7", axis="#c2c2c2", ours="#257de0", stock="#8b8b8b", coming="#d4d4d4", page="#ffffff"),
+    "dark": dict(first="#efefef", second="#9c9c9c", grid="#303030", axis="#474747", ours="#338ced", stock="#8b8b8b", coming="#4b4b4b", page="#0d1117"),
+}
+RELEASE = re.search("^release=(.+)$", pathlib.Path(__file__).with_name("lib.sh").read_text(), re.M)[1]
+FONT = "system-ui, -apple-system, 'Segoe UI', sans-serif"
+
+
+class Drawing:
+    """An SVG as lines of text, in the colors of one kind of page."""
+
+    def __init__(self, width, height, ink, said):
+        self.ink = ink
+        self.lines = [
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" role="img" font-family="{FONT}">',
+            f"<title>{said}</title>",
+        ]
+
+    def text(self, x, y, words, ink="second", size=13, anchor="start", weight=400):
+        self.lines.append(f'<text x="{x:.1f}" y="{y:.1f}" fill="{self.ink[ink]}" font-size="{size}" text-anchor="{anchor}" font-weight="{weight}">{words}</text>')
+
+    def rule(self, x1, y1, x2, y2, ink="grid"):
+        self.lines.append(f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" stroke="{self.ink[ink]}" stroke-width="1"/>')
+
+    def through(self, points, ink):
+        path = " ".join(f"{x:.1f},{y:.1f}" for x, y in points)
+        self.lines.append(f'<polyline points="{path}" fill="none" stroke="{self.ink[ink]}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>')
+
+    def plays(self, seconds, rests):
+        """The picture plays for so many `seconds` and then rests, again and again: `from_then` and `grows` say what does."""
+        self.playing, self.cycle = seconds, seconds + rests
+        self.moves = []
+
+    def from_then(self, at):
+        """The name for what is seen from a moment on."""
+        name = f"m{len(self.moves)}"
+        share = 100 * at / self.cycle
+        self.moves.append(f"@keyframes {name}{{0%,{share:.2f}%{{opacity:0}}{min(share + 1, 100):.2f}%,100%{{opacity:1}}}}.{name}{{animation:{name} {self.cycle}s linear infinite}}")
+        return name
+
+    def grows(self, x1, x2, height):
+        """The name of a cut that lets more be seen from the left as time goes on, all of it at the end."""
+        name = f"m{len(self.moves)}"
+        self.moves.append(
+            f"@keyframes {name}{{0%{{transform:scaleX(0)}}{100 * self.playing / self.cycle:.2f}%,100%{{transform:scaleX(1)}}}}"
+            f".{name}{{animation:{name} {self.cycle}s linear infinite;transform-origin:{x1:.1f}px 0}}"
+        )
+        self.lines.append(f'<clipPath id="{name}"><rect class="{name}" x="{x1:.1f}" y="0" width="{x2 - x1:.1f}" height="{height}"/></clipPath>')
+        return name
+
+    def played(self):
+        self.lines.append(f"<style>{''.join(self.moves)}@media (prefers-reduced-motion:reduce){{*{{animation:none!important}}}}</style>")
+
+    def group(self, attributes=""):
+        self.lines.append(f"<g{' ' + attributes if attributes else ''}>")
+
+    def ends(self):
+        self.lines.append("</g>")
+
+    def dot(self, x, y, ink):
+        self.lines.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4.5" fill="{self.ink[ink]}" stroke="{self.ink["page"]}" stroke-width="2"/>')
+
+    def bar(self, x1, x2, y, thick, ink, ends="right"):
+        """A bar whose `ends` (left, right, both) are round: the others go on, or stand on the axis."""
+        left, right = (4 if ends in (side, "both") else 0 for side in ("left", "right"))
+        self.lines.append(
+            f'<path d="M{x1 + left:.1f},{y:.1f}H{x2 - right:.1f}a{right},{right} 0 0 1 {right},{right}v{thick - 2 * right}a{right},{right} 0 0 1 -{right},{right}'
+            f'H{x1 + left:.1f}a{left},{left} 0 0 1 -{left},-{left}v-{thick - 2 * left}a{left},{left} 0 0 1 {left},-{left}Z" fill="{self.ink[ink]}"/>'
+        )
+
+    def save(self, path):
+        with open(path, "w", encoding="utf-8", newline="\n") as file:
+            file.write("\n".join([*self.lines, "</svg>", ""]))
+
+
+def first_command(measured, ink):
+    """How long the first command takes, against how much memory there is to bring."""
+    width, height, left, right, top, bottom = 760, 380, 44, 178, 78, 46
+    sizes = sorted({size for _, size in measured})
+    most = max(statistics.median(times["first"]) for times in measured.values())
+    high = next(step for step in (2, 4, 6, 8, 10, 16, 20, 24, 32, 40, 60) if step >= most)
+    wide = max(1, round(sizes[-1] + 0.49))
+    step = next(step for step in (1, 2, 4, 5, 10, 20, 50) if wide / step <= 6)
+    x = lambda gib: left + gib / wide * (width - left - right)
+    y = lambda seconds: height - bottom - seconds / high * (height - top - bottom)
+    wakes = min(len(times["first"]) for times in measured.values())
+    picture = Drawing(width, height, ink, f"Seconds from the wake to the first command: virtax {RELEASE} grows with the machine's memory, Headstart does not")
+    picture.text(0, 18, "Seconds from the wake to the first command", "first", 16, weight=600)
+    picture.text(0, 40, f"The machine's memory is in an S3-like bucket behind a 10 Gbit/s network. Medians of at least {wakes} wakes each.")
+    for tick in range(5):
+        seconds = high * tick / 4
+        picture.rule(left, y(seconds), width - right, y(seconds), "axis" if tick == 0 else "grid")
+        picture.text(left - 10, y(seconds) + 4, f"{seconds:g}", anchor="end")
+    for gib in range(0, wide + 1, step):
+        picture.text(x(gib), height - bottom + 20, f"{gib}", anchor="middle")
+    picture.text((left + width - right) / 2, height - 6, "GiB of memory to bring", anchor="middle")
+    for which, name in (("stock", f"virtax {RELEASE}"), ("ours", "Headstart")):
+        points = [(size, statistics.median(measured[which, size]["first"])) for size in sizes if (which, size) in measured]
+        picture.through([(x(size), y(time)) for size, time in points], which)
+        for size, time in points:
+            picture.dot(x(size), y(time), which)
+        size, time = points[-1]
+        picture.text(x(size) + 14, y(time) - 3, f"{time:.2f} s", "first", 16, weight=600)
+        picture.text(x(size) + 14, y(time) + 14, name)
+    return picture
+
+
+def one_wake(measured, ink):
+    """A wake as it goes on: when the machine's memory comes, and from when on it answers. Of the largest one that is soon over."""
+    sizes = [size for which, size in measured if which == "stock"]
+    size = max([size for size in sizes if statistics.median(measured["stock", size]["here"]) < 10] or [min(sizes)])
+    gib = measured["ours", size]["gib"]
+    middle = {which: {what: statistics.median(measured[which, size][what]) for what in ("first", "here")} for which in ("stock", "ours")}
+    width, height, left, right, top = 760, 262, 128, 16, 74
+    long = max(times[what] for times in middle.values() for what in times) * 1.18
+    x = lambda seconds: left + seconds / long * (width - left - right)
+    picture = Drawing(width, height, ink, f"A machine of {gib} GiB wakes: virtax {RELEASE} answers once all of its memory is here, Headstart long before")
+    picture.text(0, 18, f"A machine of {gib} GiB wakes, {size:g} GiB of its memory in the bucket", "first", 16, weight=600)
+    picture.text(width - right, 18, "in real time", anchor="end")
+    picture.plays(long, 3)
+    bottom = height - 30
+    for second in range(0, int(long) + 1):
+        picture.rule(x(second), top - 14, x(second), bottom, "axis" if second == 0 else "grid")
+        picture.text(x(second), bottom + 18, f"{second} s" if second else "wake", anchor="middle")
+    now = picture.grows(x(0), width - right, height)
+    for nth, (which, name) in enumerate((("stock", f"virtax {RELEASE}"), ("ours", "Headstart"))):
+        y = top + nth * 80
+        times = middle[which]
+        picture.text(0, y + 27, name, "first", 14, weight=600)
+        picture.group(f'clip-path="url(#{now})"')
+        picture.bar(x(0), x(times["here"]), y, 14, "coming")
+        picture.bar(x(times["first"]), width - right, y + 22, 18, "ours", ends="left")
+        picture.ends()
+        picture.group(f'class="{picture.from_then(times["first"])}"')
+        told = f"answers after {times['first']:.2f} s"
+        if x(times["first"]) - x(0) > 150:
+            picture.text(x(times["first"]) - 8, y + 36, told, "first", 13, "end")
+        else:
+            picture.text(x(times["first"]) + 2, y + 57, told, "first", 13)
+        picture.ends()
+    picture.played()
+    # What the two kinds of bars are.
+    picture.bar(0, 14, 36, 10, "coming", ends="both")
+    picture.text(20, 45, "its memory comes from the bucket")
+    picture.bar(236, 250, 36, 10, "ours", ends="both")
+    picture.text(256, 45, "it runs and answers")
+    return picture
+
+
+def cache(wakes, ink):
+    """How long each request waited that came to a cache from its wake on, against when it came: of every wake."""
+    width, height, left, right, top, bottom = 760, 350, 44, 16, 78, 46
+    asked = {
+        which: [tuple(map(float, one.split(":"))) for row in wakes if row["virtax"] == which for one in row["requests"].split()]
+        for which in ("stock", "ours")
+    }
+    longest = max(waited for of in asked.values() for _, waited in of)
+    high = next(step for step in (2, 4, 6, 8, 10, 15, 20, 30, 40, 60) if step >= longest)
+    long = min(high + 1, max(came for came, _ in asked["ours"]))
+    x = lambda came: left + came / long * (width - left - right)
+    y = lambda waited: height - bottom - waited / high * (height - top - bottom)
+    each = sum(row["virtax"] == "ours" for row in wakes)
+    keys, rate = int(wakes[0]["full_mib"]) / 1024, float(wakes[0]["rate"])
+    picture = Drawing(width, height, ink, f"How long each request to a cache waits: on virtax {RELEASE} until all of the machine's memory is here, on Headstart hardly at all")
+    picture.text(0, 18, "How long each request to a cache waits, in seconds", "first", 16, weight=600)
+    picture.text(0, 40, f"Valkey with {keys:g} GiB of keys. From its machine's wake on, {rate:g} requests a second come. Each dot is one, of {each} wakes.")
+    for tick in range(5):
+        waited = high * tick / 4
+        picture.rule(left, y(waited), width - right, y(waited), "axis" if tick == 0 else "grid")
+        picture.text(left - 10, y(waited) + 4, f"{waited:g}", anchor="end")
+    for second in range(0, int(long) + 1):
+        picture.text(x(second), height - bottom + 20, f"{second}", anchor="middle")
+    picture.text((left + width - right) / 2, height - 6, "seconds after the wake that it came", anchor="middle")
+    for which in ("stock", "ours"):
+        dots = "".join(f"M{x(came):.1f},{y(waited):.1f}h0" for came, waited in asked[which] if came <= long)
+        picture.lines.append(f'<path d="{dots}" fill="none" stroke="{ink[which]}" stroke-width="5" stroke-linecap="round" stroke-opacity="0.55"/>')
+    # Each named above its dots: the one half way down its line, the other near the wake.
+    half = x(statistics.median(waited for came, waited in asked["stock"] if came < 0.05) / 2) + 16
+    highest = max(waited for came, waited in asked["stock"] if half - 6 < x(came) < half + 96)
+    picture.text(half, y(highest) - 12, f"virtax {RELEASE}", "first", 14, weight=600)
+    highest = max(waited for came, waited in asked["ours"] if came < long / 3)
+    picture.text(x(long * 0.12), y(highest) - 12, "Headstart", "first", 14, weight=600)
+    return picture
+
+
+def main():
+    if len(sys.argv) != 4:
+        sys.exit(__doc__)
+    measured = collections.defaultdict(lambda: collections.defaultdict(list))
+    with open(sys.argv[1], newline="") as file:
+        for row in csv.DictReader(file):
+            # The first wake after a boot is another matter: the tables have it.
+            if row["round"] == "0":
+                continue
+            of = measured[row["virtax"], round(int(row["full_mib"]) / 1024, 2)]
+            of["first"].append(float(row["first_command_s"]))
+            of["here"].append(float(row["memory_here_s"]))
+            of["gib"] = row["gib"]
+    with open(sys.argv[2], newline="") as file:
+        asked = [row for row in csv.DictReader(file) if row["round"] != "0"]
+    for page, ink in INK.items():
+        first_command(measured, ink).save(f"{sys.argv[3]}/first-command-{page}.svg")
+        one_wake(measured, ink).save(f"{sys.argv[3]}/one-wake-{page}.svg")
+        cache(asked, ink).save(f"{sys.argv[3]}/cache-{page}.svg")
+
+
+main()

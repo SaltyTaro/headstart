@@ -1,0 +1,48 @@
+#!/bin/bash
+# A program that people run, not one made to measure with: a Valkey cache with MIB MiB of keys in a machine of GIB GiB. It is
+# hibernated and woken, and from the wake on requests come to it, each over a connection of its own: a few keys are asked for
+# most of the time. Times how long each request waits.
+#   cache stock|ours ROUNDS GIB:MIB [RATE [SECONDS]]     RATE requests a second (10) for SECONDS (12) from each wake on
+# One line for each wake is added to $HEADSTART_WORK/cache.csv: the last column has when each request came and how long it
+# waited, in seconds, as 0.300:0.0123. Wake 0 is the first after the machine booted.
+. "$(dirname "$0")/lib.sh"
+[ $# -ge 3 ] || { sed -n '2,/^\. /p' "$0" | sed -n 's/^# \{0,1\}//p' >&2; exit 2; }
+which=$1 rounds=$2 gib=${3%:*} mib=${3#*:} rate=${4:-10} seconds=${5:-12}
+"$here/use" "$which" || exit 1
+results=$work/cache.csv
+[ -e "$results" ] || echo "virtax,gib,full_mib,round,rate,memory_here_s,wrong,requests" >"$results"
+[ "$work/ours/cache" -nt "$here/cache.c" ] || gcc -O2 -static -pthread -o "$work/ours/cache" "$here/cache.c" -lm || die "cache.c does not compile"
+# A key and its value take about 1,100 bytes there.
+keys=$((mib * 1048576 / 1100))
+net=$(j network list | jq -r '.networks[]? | select(.name == "bench") | .id' | head -1)
+[ -n "$net" ] || net=$(j network create --name bench | jq -r .id)
+disk=$(j disk from-image "${CACHE_IMAGE:-public.ecr.aws/valkey/valkey:8.1-alpine}" --architecture "$architecture" --name cache | jq -r .id)
+v disk wait "$disk" >/dev/null || die "disk $disk is not ready"
+has_room "$gib"
+machine=$(j machine create "$disk" --name cache --cpus "${CPUS:-2}" --memory "${gib}G" --net "eth0=$net" -- valkey-server --save "" --appendonly no --protected-mode no | jq -r '.id // empty')
+[ -n "$machine" ] || die "no machine is made"
+trap 'removed "$machine"' EXIT
+answers "$machine"
+address=$(j machine get "$machine" | jq -r '.shape.devices[] | select(.kind == "net") | .address')
+"$work/ours/cache" fill "$address" "$keys" || die "the cache is not filled"
+# It has been a cache for a few seconds before it is put to sleep for the first time.
+"$work/ours/cache" ask "$address" "$keys" "$(now)" 6 "$rate" >/dev/null || die "the cache was not asked"
+for round in $(seq 0 "$rounds"); do
+    hibernated "$machine"
+    sleep 1
+    has_room "$gib"
+    # The requests are ready to come by then.
+    at=$(awk -v now="$(now)" 'BEGIN { printf "%.3f", now + 3 }')
+    "$work/ours/cache" ask "$address" "$keys" "$at" "$seconds" "$rate" >"$work/cache.said" &
+    asked=$!
+    sleep "$(awk -v now="$(now)" -v at="$at" 'BEGIN { printf "%.3f", at - now }')"
+    v machine wake "$machine" >/dev/null || die "machine $machine is not woken"
+    wait $asked || die "the cache was not asked"
+    said=$(cat "$work/cache.said")
+    whole=$(memory_here "$at")
+    # Of the requests that came in the first five seconds: how long the middle one waited, and the longest.
+    waits=$(jq -r '[.requests[] | select(.[0] < 5) | .[1]] | sort | "\(.[length / 2 | floor]) s at the median and \(last) s at most"' <<<"$said")
+    say "$which, $gib GiB, wake $round: the first request answered after $(jq -r '.requests[0][1]' <<<"$said") s; those of the first 5 s waited $waits; memory here after $whole s; $(jq -r .wrong <<<"$said") answers wrong"
+    echo "$which,$gib,$mib,$round,$rate,$whole,$(jq -r .wrong <<<"$said"),$(jq -r '.requests | map("\(.[0]):\(.[1])") | join(" ")' <<<"$said")" >>"$results"
+    [ "$(jq -r .wrong <<<"$said")" = 0 ] || die "answers were not what was written"
+done

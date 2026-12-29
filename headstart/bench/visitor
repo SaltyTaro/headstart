@@ -1,0 +1,75 @@
+#!/bin/bash
+# Somebody opens a page that a hibernated machine serves: virtax's own ingress node holds the request, has the machine woken, and
+# passes the request on once it runs. It holds one for ten seconds at most. Times how long the visitor waits, and what they get:
+# the page is made from the 2,000 pages of memory that the machine works with.
+#   visitor stock|ours ROUNDS GIB:MIB...     machines of GIB GiB, MIB MiB of it full
+# One line for each wake is added to $HEADSTART_WORK/visitor.csv. Wake 0 is the first after the machine booted.
+. "$(dirname "$0")/lib.sh"
+[ $# -ge 3 ] || { sed -n '2,/^\. /p' "$0" | sed -n 's/^# \{0,1\}//p' >&2; exit 2; }
+which=$1 rounds=$2
+shift 2
+"$here/use" "$which" || exit 1
+results=$work/visitor.csv
+[ -e "$results" ] || echo "virtax,gib,full_mib,round,answer,seconds" >"$results"
+site=visitor.headstart.test at=$(address)
+
+# The ingress node sends whoever comes without TLS to where there is, so the name has a certificate, made here. Only this script resolves it.
+named() {
+    local dir=$work/visitor certificate host kept
+    mkdir -p "$dir"
+    certificate=$(j certificate list | jq -r '.certificates[]? | select(.name == "visitor") | .id' | head -1)
+    if [ -z "$certificate" ]; then
+        quietly certificate openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 -subj "/CN=$site" \
+            -addext "subjectAltName=DNS:$site" -keyout "$dir/key.pem" -out "$dir/certificate.pem"
+        kept=$(j secret store create --name visitor --secret "certificate=$dir/certificate.pem" --secret "key=$dir/key.pem" | jq -r '.id // empty')
+        [ -n "$kept" ] || die "the certificate is not kept"
+        certificate=$(j certificate import "$kept/certificate" "$kept/key" --name visitor | jq -r '.id // empty')
+        [ -n "$certificate" ] || die "the certificate is not taken"
+    fi
+    host=$(j host list | jq -r --arg n "$site" '.hosts[]? | select(.hostname == $n) | .id' | head -1)
+    if [ -n "$host" ]; then v host route "$host" --to "$1:80" >/dev/null; else v host create "$site" --to "$1:80" --certificate "$certificate" --wakes >/dev/null; fi ||
+        die "the name does not reach machine $1"
+}
+# Says the answer and the seconds it took; what was answered is in visitor.said. On a cluster of one server the ingress node has a network of
+# its own, which this server does not reach at its own address: the visitor comes from there.
+visit() {
+    sudo ip netns exec vx-ingress curl -sk -m 60 -w '\n%{http_code} %{time_total}\n' --resolve "$site:443:$at" "https://$site/" >"$work/visitor.all"
+    sed '$d' "$work/visitor.all" >"$work/visitor.said"
+    tail -n 1 "$work/visitor.all"
+}
+
+for size in "$@"; do
+    gib=${size%:*} mib=${size#*:}
+    machine_with "$gib" "$mib"
+    printf '%s\n' '#!/bin/sh' 'while read -r line; do [ ${#line} -gt 1 ] || break; done' 'said=$(/mem ask set 2000)' \
+        'printf "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${#said}\r\nConnection: close\r\n\r\n%s" "$said"' >"$work/visitor.page"
+    v machine fs write "$machine" /page --input "$work/visitor.page" --mode 755 >/dev/null || die "the page is not put in"
+    v machine exec "$machine" -- sh -c 'pgrep -x nc >/dev/null || setsid nc -lk -p 80 -e /page >/dev/null 2>&1 </dev/null &'
+    named "$machine"
+    for _ in $(seq 50); do [ "$(visit | cut -d' ' -f1)" = 200 ] && break; sleep 0.2; done
+    [ "$(jq -r .wrong "$work/visitor.said" 2>/dev/null)" = 0 ] || die "the page does not open: $(head -c 200 "$work/visitor.said")"
+    visited=-11
+    for round in $(seq 0 "$rounds"); do
+        [ "$round" = 0 ] && nth="wake 0, the first since it booted" || nth="wake $round"
+        hibernated "$machine"
+        sleep 1
+        has_room "$gib"
+        # The release's ingress node asks for a machine once in ten seconds, also when it woke and sleeps again since: whoever comes
+        # then waits for nothing (README, "Found on the way"). That is not what is measured here.
+        until [ $((SECONDS - visited)) -gt 10 ]; do sleep 0.2; done
+        visited=$SECONDS
+        read -r answer seconds < <(visit)
+        seconds=$(printf %.3f "$seconds")
+        if [ "$answer" = 200 ]; then
+            [ "$(jq -r .wrong "$work/visitor.said")" = 0 ] || die "the page was made from wrong memory"
+            say "$which, $gib GiB, $nth: the visitor has the page after $seconds s"
+        else
+            say "$which, $gib GiB, $nth: the visitor is told after $seconds s: $answer, $(head -c 80 "$work/visitor.said")"
+        fi
+        echo "$which,$gib,$mib,$round,$answer,$seconds" >>"$results"
+        # The machine goes on waking when its visitor was sent away.
+        answers "$machine"
+        memory_here "$(awk -v now="$(now)" 'BEGIN { printf "%.3f", now - 60 }')" 2 >/dev/null
+    done
+    removed "$machine"
+done

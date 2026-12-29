@@ -1,0 +1,13 @@
+A page is written to the put-away file while the machine can still write it.
+Found by schedules::
+
+--- a/worker/kernel/zig/Away.zig
++++ b/worker/kernel/zig/Away.zig
+@@ -820,7 +820,6 @@
+         pending[pending_len] = .{ .slot = first + offset };
+         pending_len += 1;
+     }
+-    for (regions[0..count]) |region| region.zap(index, taken);
+     if (kernel.file.writeRun(target, first, pages, @intCast(taken)) != 0) {
+         for (0..taken) |offset| _ = change(first + offset, .unflushed, .abandoned);
+         return error.Unwritten;

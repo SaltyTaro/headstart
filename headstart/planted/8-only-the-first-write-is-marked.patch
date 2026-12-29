@@ -1,0 +1,14 @@
+A page is marked as written only as it is copied up, not when it is written again after it was told or frozen.
+Found by schedules::
+
+--- a/worker/kernel/zig/fault.zig
++++ b/worker/kernel/zig/fault.zig
+@@ -43,7 +43,7 @@
+     var copying = Copying{ .region = region, .index = index, .current = current };
+     const own = try chain.owned(index, &copying);
+     if (own.displaced != null) kernel.hooks.holdCopied();
+-    region.markWritten(index);
++    if (own.displaced != null) region.markWritten(index);
+     const stale = !copying.zapped and if (current) |mapped|
+         mapped != own.page
+     else if (own.displaced) |displaced|

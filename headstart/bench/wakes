@@ -1,0 +1,40 @@
+#!/bin/bash
+# Wakes a hibernated machine whose memory is in the bucket, and times how long it is until it answers its first command,
+# and until a program in it has read what it works with: 2,000 pages all over the memory, the same each time (SET). Then
+# reads every page of its memory, and says how many are not as they were written. Wake 0 is the first after the machine
+# booted, and is told apart from the others.
+#   wakes stock|ours ROUNDS GIB:MIB...     machines of GIB GiB, MIB MiB of it full of what cannot be packed
+# One line for each wake is added to $HEADSTART_WORK/wakes.csv.
+. "$(dirname "$0")/lib.sh"
+[ $# -ge 3 ] || { sed -n '2,/^\. /p' "$0" | sed -n 's/^# \{0,1\}//p' >&2; exit 2; }
+which=$1 rounds=$2
+shift 2
+"$here/use" "$which" || exit 1
+results=$work/wakes.csv
+[ -e "$results" ] || echo "virtax,gib,full_mib,round,first_command_s,every_page_read_s,memory_here_s,wrong_pages,hibernated_s,working_set_s" >"$results"
+for size in "$@"; do
+    gib=${size%:*} mib=${size#*:}
+    machine_with "$gib" "$mib"
+    for round in $(seq 0 "$rounds"); do
+        [ "$round" = 0 ] && nth="wake 0, the first since it booted" || nth="wake $round"
+        at=$(now)
+        hibernated "$machine"
+        slept=$(since "$at")
+        sleep 1
+        has_room "$gib"
+        at=$(now)
+        v machine wake "$machine" >/dev/null || die "machine $machine is not woken"
+        answers "$machine"
+        first=$(since "$at")
+        worked=$(ask "$machine" set "${SET:-2000}") && works=$(since "$at")
+        [ "$(jq -r .wrong <<<"$worked")" = 0 ] || die "what the program works with is not as it was written: $worked"
+        checked=$(ask "$machine" check)
+        all=$(since "$at")
+        wrong=$(jq -r .wrong <<<"$checked") || die "machine $machine does not say how its memory is: $checked"
+        whole=$(memory_here "$at")
+        say "$which, $gib GiB, $nth: first command after $first s; what it works with read after $works s; memory here after $whole s; every page read after $all s, $wrong wrong"
+        echo "$which,$gib,$mib,$round,$first,$all,$whole,$wrong,$slept,$works" >>"$results"
+        [ "$wrong" = 0 ] || die "$wrong pages of machine $machine are not as they were written"
+    done
+    removed "$machine"
+done

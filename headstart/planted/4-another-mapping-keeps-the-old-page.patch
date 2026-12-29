@@ -1,0 +1,14 @@
+A page copied up stays mapped where another process read it before.
+Found by schedules::
+
+--- a/worker/kernel/zig/fault.zig
++++ b/worker/kernel/zig/fault.zig
+@@ -50,7 +50,7 @@
+         !copying.looked and region.isSeen(displaced)
+     else
+         false;
+-    if (stale) region.zap(index, 1);
++    if (stale and current != null) region.zap(index, 1);
+     return @intCast(kernel.page.insert(fault, own.page, true));
+ }
+ 

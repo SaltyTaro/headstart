@@ -1,0 +1,14 @@
+Of a page that several layers have, a merge takes the lowest one's.
+Found by schedules::
+
+--- a/worker/kernel/zig/merge.zig
++++ b/worker/kernel/zig/merge.zig
+@@ -34,7 +34,7 @@
+     var level = at + count;
+     while (level > at) {
+         level -= 1;
+-        try gather(merged, old.layers[level]);
++        try gather(merged, old.layers[2 * at + count - 1 - level]);
+     }
+     const chain = kernel.heap.make(Chain) orelse return error.OutOfMemory;
+     chain.depth = old.depth - count + 1;

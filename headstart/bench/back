@@ -1,0 +1,24 @@
+#!/bin/bash
+# Headstart and the release take each other's machines: a machine is put to sleep by the one and woken by the other, back and
+# forth, writes 20,000 pages all over its memory anew before each sleep, and has every page as it was written last after each wake.
+#   back GIB:MIB     a machine of GIB GiB, MIB MiB of it full
+. "$(dirname "$0")/lib.sh"
+[ $# = 1 ] || { sed -n '2,/^\. /p' "$0" | sed -n 's/^# \{0,1\}//p' >&2; exit 2; }
+gib=${1%:*} mib=${1#*:}
+declare -A named=([stock]="virtax $release" [ours]=Headstart)
+was=stock
+"$here/use" "$was" || exit 1
+machine_with "$gib" "$mib"
+for which in ours stock ours; do
+    written=$(ask "$machine" write 20000 | jq -r .rewritten)
+    hibernated "$machine"
+    "$here/use" "$which" >/dev/null || exit 1
+    has_room "$gib"
+    v machine wake "$machine" >/dev/null || die "${named[$which]} does not wake what ${named[$was]} put to sleep"
+    answers "$machine"
+    checked=$(WITHIN=600 ask "$machine" check)
+    jq -e --argjson written "${written:-1}" '.wrong == 0 and .rewritten >= $written' <<<"$checked" >/dev/null || die "after ${named[$was]} put it to sleep and ${named[$which]} woke it, its memory is not as it was: $checked"
+    say "put to sleep by ${named[$was]}, woken by ${named[$which]}: $(jq -r .pages <<<"$checked") pages, all as they were written last"
+    was=$which
+done
+removed "$machine"

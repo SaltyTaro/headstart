@@ -1,0 +1,18 @@
+What is still to come of a layer is taken for what it does not have: the machine sees what lies below.
+Found by schedules::
+
+--- a/worker/kernel/zig/Layer.zig
++++ b/worker/kernel/zig/Layer.zig
+@@ -202,11 +202,10 @@
+ /// What is still to come is read before the pages: a layer found whole had
+ /// them all laid before, and a page laid meanwhile is found.
+ pub fn has(layer: *const Layer, index: u64) Has {
+-    const coming = layer.stillComing();
+     return switch (kernel.store.find(layer.store, index)) {
+         .page => |page| .{ .page = page },
+         .away => |entry| .{ .away = entry },
+-        .nothing => if (coming != null and coming.?.has(index)) .to_come else .nothing,
++        .nothing => .nothing,
+     };
+ }
+ 

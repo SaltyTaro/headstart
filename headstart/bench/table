@@ -1,0 +1,131 @@
+#!/bin/bash
+# The tables of what was measured, from the files that `wakes`, `forks`, `cache`, `visitor`, `interrupted` and `drill` write: the
+# middle one of each kind of time and the slowest, of virtax's release and of Headstart.
+. "$(dirname "$0")/lib.sh"
+[ -e "$work/wakes.csv" ] || [ -e "$work/forks.csv" ] || die "nothing was measured: headstart/bench/wakes does that"
+# What both tables need: the times told of a thing, and how they are written.
+times='
+    function told(which, what, time) { held[which, what] = held[which, what] " " time; many[which, what]++ }
+    function middle(which, what,   n, i, j, x, sorted) {
+        n = split(held[which, what], sorted, " ")
+        if (!n) return ""
+        for (i = 2; i <= n; i++) for (j = i; j > 1 && sorted[j - 1] + 0 > sorted[j] + 0; j--) { x = sorted[j]; sorted[j] = sorted[j - 1]; sorted[j - 1] = x }
+        slowest = sorted[n]
+        return n % 2 ? sorted[(n + 1) / 2] : (sorted[n / 2] + sorted[n / 2 + 1]) / 2
+    }
+    function seconds(time) { return time < 0.05 ? sprintf("%.1f ms", time * 1000) : sprintf("%.2f s", time) }
+    function right(wrong) { return wrong ? wrong " were not" : "all of them were" }
+    function said(which, what, bold,   time) {
+        time = middle(which, what)
+        if (time == "") return "-"
+        return sprintf(bold ? "**%s**" : "%s", seconds(time)) (many[which, what] > 1 ? " (slowest " seconds(slowest) ")" : "")
+    }
+    function faster(what,   stock, ours) {
+        stock = middle("stock", what); ours = middle("ours", what)
+        return stock != "" && ours ? sprintf(stock / ours < 20 ? "%.1f" : "%.0f", stock / ours) + 0 "x" : ""
+    }
+    function line(who, name, what,   times) {
+        times = faster(what)
+        printf "| %s | %s | %s | %s | %s |\n", who, name, said("stock", what, 0), said("ours", what, times + 0 >= 1.2), times
+    }'
+if [ -e "$work/wakes.csv" ]; then
+    awk -F, -v release="$release" "$times"'
+    NR > 1 {
+        size = $2 "," $3
+        if (!(size in seen)) { seen[size] = 1; sizes[++kinds] = size }
+        if ($4 == 0) { told($1, size "booted", $5); told($1, size "booted works", $10) }
+        else { told($1, size "first", $5); told($1, size "works", $10); told($1, size "here", $7); told($1, size "all", $6) }
+        wrong += $8; pages += $3 * 256; wakes[$1]++
+    }
+    END {
+        print "| Machine woken from the bucket | | virtax " release " | Headstart | |"
+        print "|---|---|---|---|---|"
+        for (i = 1; i <= kinds; i++) {
+            size = sizes[i]; split(size, part, ",")
+            line(sprintf("**%s GiB**, %.1f GiB of it full", part[1], part[2] / 1024), "first command", size "first")
+            line("", "2,000 pages it works with read", size "works")
+            line("", "the first wake after its boot: first command", size "booted")
+            line("", "the first wake after its boot: those pages read", size "booted works")
+            line("", "all of its memory here", size "here")
+            line("", "every page read", size "all")
+        }
+        printf "\n%d wakes of virtax %s and %d of Headstart. %.1f million pages were read back after them, and %s as written.\n", wakes["stock"], release, wakes["ours"], pages / 1e6, right(wrong)
+    }' "$work/wakes.csv"
+fi
+if [ -e "$work/forks.csv" ]; then
+    echo
+    # Files of earlier versions also have starts from a machine that had slept and woken before its capture: they are not of this table.
+    awk -F, -v release="$release" "$times"'
+    NR == 1 { for (i = 1; i <= NF; i++) if ($i == "woken_before") woken = i }
+    NR > 1 && !(woken && $woken == 1) {
+        size = $2 "," $3 "," $5
+        if (!(size in seen)) { seen[size] = 1; sizes[++kinds] = size }
+        told($1, size "first", $6); told($1, size "last", $7); told($1, size "works", $10)
+        wrong += $9; machines += $5
+    }
+    END {
+        print "| Machines started at once from one capture | | virtax " release " | Headstart | |"
+        print "|---|---|---|---|---|"
+        for (i = 1; i <= kinds; i++) {
+            size = sizes[i]; split(size, part, ",")
+            line(sprintf("**%s of %s GiB**, %.1f GiB full", part[3], part[1], part[2] / 1024), "the first answers", size "first")
+            line("", "the last answers", size "last")
+            line("", "each has read 2,000 pages", size "works")
+        }
+        printf "\n%d machines were started so. One of each round read every page of its memory, and %s as written.\n", machines, right(wrong)
+    }' "$work/forks.csv"
+fi
+if [ -e "$work/cache.csv" ]; then
+    echo
+    awk -F, -v release="$release" "$times"'
+    NR > 1 && $4 > 0 {
+        size = sprintf("**%s GiB**, %.1f GiB of keys", $2, $3 / 1024)
+        rate = $5; wrong += $7
+        came = split($8, requests, " ")
+        for (nth = 1; nth <= came; nth++) {
+            split(requests[nth], one, ":")
+            if (nth == 1) told($1, "first", one[2])
+            if (one[1] < 5) told($1, "waits", one[2])
+        }
+    }
+    END {
+        printf "| A cache that %s requests a second come to from its wake on | | virtax %s | Headstart | |\n", rate, release
+        print "|---|---|---|---|---|"
+        line(size, "the first request is answered after", "first")
+        line("", "a request of the first 5 seconds waits", "waits")
+        printf "\n%s\n", wrong ? wrong " answers were not what was written." : "Every answer was as written."
+    }' "$work/cache.csv"
+fi
+if [ -e "$work/visitor.csv" ]; then
+    echo
+    awk -F, -v release="$release" "$times"'
+    # The ingress node lets a visitor wait for ten seconds at most, and says then that the machine does not run.
+    function visited(which, size, bold) {
+        if (!sent[which, size]) return said(which, size, bold)
+        return sprintf("an error after %.1f s", middle(which " sent away", size)) (many[which, size] ? sprintf(", %d times of %d", sent[which, size], sent[which, size] + many[which, size]) : "")
+    }
+    NR > 1 {
+        if (!($2 in full)) { full[$2] = $3 / 1024; order[++sizes] = $2 }
+        # The first wake after the boot is told apart.
+        size = $4 > 0 ? $2 : $2 " booted"
+        if ($5 == 200) told($1, size, $6); else { sent[$1, size]++; told($1 " sent away", size, $6) }
+    }
+    END {
+        print "| Somebody opens a page that a hibernated machine serves, through virtax\047s own ingress node | virtax " release " | Headstart | |"
+        print "|---|---|---|---|"
+        for (nth = 1; nth <= sizes; nth++) {
+            size = order[nth]
+            printf "| **%s GiB**, %.1f GiB of it full: the visitor has the page after | %s | %s | %s |\n", size, full[size], visited("stock", size, 0), visited("ours", size, 1), sent["stock", size] ? "" : faster(size)
+            size = size " booted"
+            printf "| the same at the first wake after its boot | %s | %s | %s |\n", visited("stock", size, 0), visited("ours", size, 1), sent["stock", size] ? "" : faster(size)
+        }
+    }' "$work/visitor.csv"
+fi
+if [ -e "$work/interrupted.tsv" ]; then
+    printf '\n| The storage server is killed once the first of the memory is here | First command after the wake | Pages wrong |\n|---|---|---|\n'
+    awk -F'\t' -v release="$release" 'NR > 1 { printf "| %s | %s | %s |\n", $1 == "stock" ? "virtax " release : "Headstart", $4, $5 }' "$work/interrupted.tsv"
+fi
+if [ -e "$work/drills.tsv" ]; then
+    printf '\n| While the memory of a machine was still coming | What came of it | Pages wrong |\n|---|---|---|\n'
+    awk -F'\t' 'NR > 1 { printf "| %s | %s | %s |\n", $1, $3, $4 }' "$work/drills.tsv"
+fi

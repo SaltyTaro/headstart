@@ -1,0 +1,46 @@
+#!/bin/bash
+# Would the tests see a mistake in the host module? Each patch beside this script plants one in a copy of this repository, and the test it names runs
+# over that in a virtual machine booted from Ubuntu's own kernel. Eight are found by the schedules drawn at random (worker/kernel/tests/memory/
+# schedules.rs); two are races that last nanoseconds, and have a test of their own, which runs until it meets them, 30 times at most. The
+# module of this server is left alone.
+#   run [N...]     the mistakes of these numbers; all of them unless told
+# It wants what virtax's own tests of the module want: ./setup, and /dev/kvm.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../.." && pwd)
+copy=$(mktemp -d)
+trap 'rm -rf "$copy"' EXIT
+cd "$root"
+git ls-files -z | tar --null -T - -cf - | tar -xf - -C "$copy"
+export CARGO_TARGET_DIR=$root/target/planted VIRTAX_TRY_CACHE=${VIRTAX_TRY_CACHE:-$root/target/virtax-try}
+export VIRTAX_TRY_SCHEDULES=${VIRTAX_TRY_SCHEDULES:-300}
+cd "$copy"
+missed=0
+for patch in "$here"/*.patch; do
+    name=$(basename "$patch" .patch)
+    [ $# = 0 ] || [[ " $* " == *" ${name%%-*} "* ]] || continue
+    head -1 "$patch"
+    patch -s -p1 <"$patch"
+    VIRTAX_TRY_FILTER=$(sed -n 's/^Found by //p' "$patch") VIRTAX_TRY_ROUNDS=1 tries=1 ran=0
+    case $VIRTAX_TRY_FILTER in schedules::) ;; *) VIRTAX_TRY_ROUNDS=5 tries=6 ;; esac
+    export VIRTAX_TRY_FILTER VIRTAX_TRY_ROUNDS
+    for _ in $(seq $tries); do
+        worker/kernel/try/stock "${KERNEL:-6.17}" >"$copy/said" 2>&1 && ended=0 || ended=$?
+        ran=$((ran + VIRTAX_TRY_ROUNDS))
+        [ $ended = 0 ] || break
+    done
+    if [ $ended != 0 ] && grep -aq '^test result: FAILED' "$copy/said"; then
+        case $VIRTAX_TRY_FILTER in
+        schedules::) echo "  found in $(grep -aoE '[0-9]+ schedules in [0-9.]+ ?[a-zµ]+' "$copy/said" | tail -1): $(grep -aoE 'seed [0-9]+: .*' "$copy/said" | head -1)" ;;
+        *) echo "  found in $(grep -ac '^test result: FAILED' "$copy/said") of $ran runs of $VIRTAX_TRY_FILTER" ;;
+        esac
+    elif [ $ended = 0 ]; then
+        echo "  NOT FOUND"
+        missed=1
+    else
+        tail -n 20 "$copy/said"
+        exit 1
+    fi
+    patch -s -R -p1 <"$patch"
+done
+exit $missed

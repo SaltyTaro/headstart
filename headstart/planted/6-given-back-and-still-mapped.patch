@@ -1,0 +1,13 @@
+A page given back stays mapped where it was.
+Found by schedules::
+
+--- a/worker/kernel/zig/release.zig
++++ b/worker/kernel/zig/release.zig
+@@ -31,7 +31,6 @@
+         if (page) |taken| kernel.page.put(taken);
+         released += 1;
+     }
+-    if (run_length != 0) region.zap(run_from, run_length);
+     return released;
+ }
+ 

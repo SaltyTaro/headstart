@@ -1,0 +1,113 @@
+#!/bin/bash
+# Makes this machine a virtax cluster of one with virtax's own installer, from its official release, its pool the
+# stand-in bucket, or the one that `bucket real` named; or takes all of it off again.
+#   cluster up          needs /dev/kvm, a kernel of 6.17 or later, sudo without a password, and a machine with no virtax
+#   cluster down        everything the cluster held is gone with it
+. "$(dirname "$0")/lib.sh"
+cluster=$work/cluster
+
+# The installer reaches its hosts by ssh. This machine lets it in by a server of its own: at 127.0.0.1 alone, for one
+# key made here alone. The machine's own ssh server and the caller's ssh settings are left as they are.
+let_in() {
+    # Where there was no ssh server, none is left running but this one.
+    command -v /usr/sbin/sshd >/dev/null || {
+        quietly sshd sudo env NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install -y openssh-server
+        sudo systemctl disable --now ssh.socket ssh.service >/dev/null 2>&1
+        say "openssh-server is installed for this, and its own service is off"
+    }
+    mkdir -p "$work/ssh" && chmod 700 "$work/ssh"
+    for key in key host_key; do [ -f "$work/ssh/$key" ] || ssh-keygen -q -t ed25519 -N '' -C headstart -f "$work/ssh/$key"; done
+    rm -f "$work/ssh/known_hosts"
+    cat >"$work/ssh/config" <<CONFIG
+Host here
+    HostName 127.0.0.1
+    Port 9422
+    User $(id -un)
+    IdentityFile $work/ssh/key
+    IdentitiesOnly yes
+    UserKnownHostsFile $work/ssh/known_hosts
+    StrictHostKeyChecking accept-new
+CONFIG
+    # In front of the real one for these scripts, and for the installer they start.
+    printf '#!/bin/sh\nexec /usr/bin/ssh -F "%s" "$@"\n' "$work/ssh/config" >"$work/bin/ssh"
+    chmod 755 "$work/bin/ssh"
+    sudo systemctl stop headstart-ssh 2>/dev/null
+    sudo systemctl reset-failed headstart-ssh 2>/dev/null
+    sudo systemd-run --quiet --collect --unit=headstart-ssh -p RuntimeDirectory=sshd -p RuntimeDirectoryPreserve=yes \
+        /usr/sbin/sshd -D -e -f /dev/null -h "$work/ssh/host_key" -o ListenAddress=127.0.0.1 -o Port=9422 -o UsePAM=yes \
+        -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o PermitRootLogin=no -o StrictModes=no \
+        -o PidFile=none -o "AuthorizedKeysFile=$work/ssh/key.pub" || die "no ssh server is started for the installer"
+    for _ in $(seq 50); do ssh here true 2>"$work/logs/ssh.log" && return; sleep 0.1; done
+    cat "$work/logs/ssh.log" >&2
+    die "the installer has no way in: ssh to 127.0.0.1:9422 fails"
+}
+
+# virtax's own example of a cluster of one, with this machine's address and card, this release, and the bucket for a pool.
+cluster_file() {
+    local endpoint=s3.headstart.test:9443 bucket=pool prefix=headstart region=us-east-1 pool
+    local key='\nkey = { id = "AKIDTESTSTORE", secret = "test-store-secret" }'
+    if [ -s "$real" ]; then
+        # With no key said, the storage server takes the one of this instance's role. Each cluster keeps to a prefix of its own.
+        read -r bucket region <"$real"
+        key='' prefix=headstart-$(date +%s) endpoint=s3.$region.amazonaws.com
+        # A bucket of S3 Express One Zone, NAME--ZONE--x-s3, is reached in its zone.
+        if [[ $bucket =~ --([a-z0-9-]+)--x-s3$ ]]; then endpoint=s3express-${BASH_REMATCH[1]}.$region.amazonaws.com; fi
+    fi
+    pool='[worker.storage.pools.pool]\nstore = "s3"\nsize = "256GiB"\n'
+    pool+="endpoint = \"https://$endpoint\"\nbucket = \"$bucket\"\nprefix = \"$prefix\"\nregion = \"$region\"$key"
+    sed -e "s/^ssh = .*/ssh = \"here\"/" -e "s/192\.0\.2\.10/$(address)/g" -e "s/^outside = .*/outside = \"$(interface)\"/" \
+        -e "s/^version = .*/version = \"$release\"/" -e "/^\[worker\.storage\.pools\.local\]/,/^size = /c\\$pool" \
+        "$repo/installer/single-node.example.toml"
+}
+
+# Whether a cluster can be made of this machine, or is made already; before anything is changed on it.
+fit() {
+    [ ! -e /etc/virtax ] || made_here || die "this machine is part of a virtax cluster already: it is left as it is"
+    case "$(uname -m)" in x86_64 | aarch64) ;; *) die "this is an $(uname -m) machine: virtax is for x86_64 and aarch64" ;; esac
+    [ "$(getconf PAGESIZE)" = 4096 ] || die "this kernel's pages have $(getconf PAGESIZE) bytes: virtax's host module is for those of 4096"
+    [ "$(printf '%s\n' 6.17 "$(uname -r)" | sort -V | head -1)" = 6.17 ] || die "the kernel here is $(uname -r): virtax's host module is for 6.17 or later"
+    [ -c /dev/kvm ] || die "there is no /dev/kvm: this machine cannot run virtual machines"
+    command -v apt-get >/dev/null || die "there is no apt-get here: what is needed is installed from Debian's or Ubuntu's packages"
+    sudo -n true || die "sudo asks for a password"
+}
+
+up() {
+    fit
+    [ ! -e /etc/virtax ] || die "the cluster is up already: 'cluster down' takes it off"
+    [ -s "$real" ] || getent hosts pool.s3.headstart.test >/dev/null || die "start the stand-in bucket first: headstart/bench/bucket"
+    let_in
+    command -v jq >/dev/null || quietly jq sudo env NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install -y jq
+    for program in vx virtax-install; do
+        VIRTAX_VERSION=$release VIRTAX_INSTALL_DIR=$work/bin quietly "$program" sh "$repo/release/install-$program.sh"
+    done
+    rm -rf "$cluster" "$work/stock" && mkdir -p "$cluster" && cp /etc/machine-id "$cluster/made-here"
+    sysctl -n net.ipv4.ip_forward >"$cluster/forwarded-before"
+    (umask 077 && cluster_file >"$cluster/cluster.toml")
+    short=$(disk_is_short 24)
+    [ -z "$short" ] || say "$short"
+    say "installing virtax $release"
+    (cd "$cluster" && virtax-install up cluster.toml) >"$work/logs/install.log" 2>&1 || { tail -40 "$work/logs/install.log" >&2; die "virtax is not installed"; }
+    say "virtax $release runs here"
+}
+
+down() {
+    made_here || die "there is no cluster on this machine that this script made"
+    local module
+    module=$(modinfo -n virtax_host 2>/dev/null)
+    # The team's own way to take a cluster off a host it was tried on.
+    eval "$(sed -n '/^down_script() {/,/^}/p' "$repo/installer/try/hosts-proof")"
+    down_script "$(cat "$cluster/forwarded-before")" '' "$(interface)" | bash >&2
+    sudo rm -f ${module:+"$module"} /etc/modules-load.d/virtax.conf /etc/modprobe.d/99-virtax-kvm-*.conf
+    sudo depmod
+    sudo systemctl stop headstart-ssh headstart-bucket 2>/dev/null
+    sudo sed -i '/headstart\.test/d' /etc/hosts
+    sudo rm -f /usr/local/share/ca-certificates/headstart-bucket.crt
+    quietly certificates sudo update-ca-certificates --fresh
+    [ ! -s "$real" ] || say "the bucket still has what the cluster kept there, under $(sed -n 's/^prefix = "\(.*\)"$/\1/p' "$cluster/cluster.toml")/"
+    rm -rf "$cluster" "$work/stock" "$work/ssh" "$work/bin/ssh" "$real"
+}
+
+case "${1:-}" in
+fit | up | down) "$1" ;;
+*) sed -n '2,/^\. /p' "$0" | sed -n 's/^# \{0,1\}//p' >&2; exit 2 ;;
+esac

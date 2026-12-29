@@ -1,0 +1,139 @@
+# Headstart on a fresh machine of GitHub's, in public: it is built from this repository, virtax's own release is installed
+# with virtax's own installer, both wake the same machines, things are broken while memory is on its way, and every page of
+# every machine is read back. Beside that, the tests of what was changed, and the host module's on both kernels it is for.
+#
+# As for every workflow here: actions are pinned by commit, permissions are given per job, nothing here has a secret.
+name: Headstart
+
+on:
+  push:
+    branches: [main]
+    # What is only written about it changes nothing of it.
+    paths-ignore: ["**.md", "headstart/figures/**", "headstart/measured/**"]
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: How many wakes of each machine count
+        required: false
+        type: string
+        default: "5"
+
+permissions: {}
+
+concurrency:
+  group: headstart-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  measured:
+    name: Installed, measured and broken
+    # Ubuntu 26.04 has a kernel the host module is for (6.17 or later); 24.04 has not.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: What this machine is
+        run: |
+          uname -r
+          lscpu | grep -E '^(Model name|CPU\(s\)|Hypervisor vendor)'
+          free -h
+          df -h /
+          ls -l /dev/kvm
+      - name: Build
+        run: QUICK=1 headstart/bench/build
+      - name: Install, measure, break
+        env:
+          ROUNDS: ${{ inputs.rounds || '5' }}
+        run: headstart/bench/run "$ROUNDS" 1:640 2:1536 4:3072
+      # Skipped without root and the module, which is loaded by now.
+      - name: The storage server's tests over the host module
+        run: |
+          . ~/.cargo/env
+          tests=$(cargo test -p virtax-storage --lib --no-run --message-format=json | jq -r 'select(.executable) | .executable')
+          sudo "$tests" --ignored vhost::
+      - name: The tables
+        if: always()
+        run: headstart/bench/table >>"$GITHUB_STEP_SUMMARY"
+      - name: What was measured, and what the programs said
+        if: always()
+        run: |
+          mkdir -p measured
+          cp ~/.cache/headstart/*.csv ~/.cache/headstart/*.tsv measured/ || true
+          sudo journalctl -u virtax-worker -u virtax-storage --no-pager -o short-precise >measured/journal.txt || true
+          sudo dmesg >measured/kernel.txt || true
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: measured
+          path: measured
+
+  tests:
+    name: Tests, ${{ matrix.part }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # One test shows only in an optimized build whether the compiler left out what it must not.
+          - part: storage server
+            os: ubuntu-26.04
+            tests: >-
+              headstart/bench/suite virtax-storage virtax-bucket &&
+              cargo test -p virtax-storage --lib --config 'profile.test.package.virtax-storage.opt-level=3' vhost::
+          - part: storage server with a bucket for its pool
+            os: ubuntu-26.04
+            tests: VIRTAX_TEST_POOL=bucket headstart/bench/suite virtax-storage -- --test engine
+          - part: worker
+            os: ubuntu-26.04
+            tests: headstart/bench/suite virtax-worker virtax-vmm
+          # GitHub's arm64 machines have no KVM: what needs it is left out by the tests themselves.
+          - part: storage server on arm64
+            os: ubuntu-24.04-arm
+            tests: headstart/bench/suite virtax-storage virtax-bucket
+          - part: worker on arm64
+            os: ubuntu-24.04-arm
+            tests: headstart/bench/suite virtax-worker virtax-vmm
+          - part: cluster settings, installer and tools
+            os: ubuntu-24.04
+            tests: headstart/bench/suite virtax-cluster virtax-install virtax-stand-in
+          # One of its tests answers DNS on port 53, as an ordinary user.
+          - part: ingress node
+            os: ubuntu-24.04
+            tests: >-
+              sudo sysctl -q net.ipv4.ip_unprivileged_port_start=53 &&
+              headstart/bench/suite virtax-ingress
+          # The archive of 24.04 has a kernel of either series: each is booted in a VM of its own.
+          - part: host module on Linux 6.17
+            os: ubuntu-24.04
+            tests: worker/kernel/try/stock 6.17
+          - part: host module on Linux 7.0
+            os: ubuntu-24.04
+            tests: worker/kernel/try/stock 7.0
+          # Each is to be found by the host module's schedules drawn at random.
+          - part: mistakes planted in the host module
+            os: ubuntu-24.04
+            tests: headstart/planted/run
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: What virtax is built with
+        run: |
+          ./setup --release
+          [ "$(uname -m)" != x86_64 ] || sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 >/dev/null
+      - name: Test
+        env:
+          TESTS: ${{ matrix.tests }}
+          CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
+        run: |
+          . ~/.cargo/env
+          [ ! -e /dev/kvm ] || sudo chmod 666 /dev/kvm
+          bash -euo pipefail -c "$TESTS"

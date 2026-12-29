@@ -1,0 +1,44 @@
+#!/bin/bash
+# Kills the storage server in the middle of a wake, as soon as the first of the machine's layers of memory is here and the
+# others are not, and times how long it is until the machine answers. systemd starts the storage server again at once, and the
+# worker asks the new one for the layers that lack. Before 0.1.22 virtax's did not where it had sent no order for just these
+# before (github.com/boxd-sh/virtax/issues/2226): so the worker is started anew first, as one that never had the machine.
+#   interrupted stock|ours GIB:MIB [SECONDS]     SECONDS: how long an answer is waited for (90)
+# One line is added to $HEADSTART_WORK/interrupted.tsv.
+. "$(dirname "$0")/lib.sh"
+[ $# -ge 2 ] || { sed -n '2,/^\. /p' "$0" | sed -n 's/^# \{0,1\}//p' >&2; exit 2; }
+which=$1 gib=${2%:*} mib=${2#*:} patience=${3:-90}
+"$here/use" "$which" || exit 1
+results=$work/interrupted.tsv
+[ -e "$results" ] || row virtax gib killed_after_s first_command wrong_pages >"$results"
+machine_with "$gib" "$mib"
+# Woken and hibernated once more, it has a small layer of memory over a large one.
+hibernated "$machine"
+has_room "$gib"
+v machine wake "$machine" >/dev/null
+answers "$machine"
+ask "$machine" write 200 >/dev/null
+hibernated "$machine"
+sudo systemctl restart virtax-storage virtax-worker
+for _ in $(seq 100); do both_run && v machine list >/dev/null 2>&1 && break; sleep 0.1; done
+sleep 3
+has_room "$gib"
+at=$(now)
+v machine wake "$machine" >/dev/null || die "machine $machine is not woken"
+until [ "$(memory_here "$at" 0)" != 0.000 ]; do
+    [ "$(since "$at" | cut -d. -f1)" -lt 30 ] || die "no memory of the machine comes"
+done
+sudo systemctl kill --kill-whom=main -s KILL virtax-storage
+killed=$(since "$at")
+if (answers "$machine" "$patience") 2>/dev/null; then
+    came="$(since "$at") s"
+    wrong=$(ask "$machine" check | jq -r .wrong)
+else
+    came="none within $patience s" wrong="-"
+fi
+say "$which: the storage server killed $killed s after the wake; first command: $came; pages wrong: ${wrong:-not known}"
+row "$which" "$gib" "$killed" "$came" "${wrong:-not known}" >>"$results"
+# What still waits goes on once the worker is started again. The machine is not left for what is measured next.
+(answers "$machine" 5) 2>/dev/null || { sudo systemctl restart virtax-worker; answers "$machine" 300; }
+removed "$machine"
+[ "$wrong" = 0 ] || [ "$wrong" = - ]

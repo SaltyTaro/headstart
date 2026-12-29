@@ -1,0 +1,21 @@
+#!/bin/bash
+# Builds what is measured: Headstart's worker program (it holds the storage server too) and host module, the stand-in
+# bucket, and the program that fills a machine's memory. QUICK=1 leaves out the release's link-time optimization.
+. "$(dirname "$0")/lib.sh"
+cd "$repo" || exit 1
+export CARGO_INCREMENTAL=0
+[ -z "${QUICK:-}" ] || export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+# virtax's own setup, once: one that broke off half way is done again.
+[ -e "$work/set-up" ] || { say "installing what virtax is built with"; quietly setup ./setup --release; touch "$work/set-up"; }
+. "$HOME/.cargo/env" 2>/dev/null || true
+say "building the host module"
+rm -f "$work"/ours/virtax-host-dkms*
+release/build-host-dkms "$release+headstart" "$work/ours" >"$work/ours/module.source" 2>"$work/logs/module.log" || { tail -20 "$work/logs/module.log" >&2; die "the host module is not built"; }
+say "building the worker and the stand-in bucket"
+quietly cargo cargo build --release --locked -p virtax-worker -p headstart-bucket
+target=${CARGO_TARGET_DIR:-$repo/target}
+for program in virtax-worker headstart-bucket; do
+    install -m 755 "$(find "$target/release" "$target"/*/release -maxdepth 1 -name $program -type f 2>/dev/null | head -1)" "$work/ours/$program"
+done
+gcc -O2 -static -pthread -o "$work/ours/mem" "$here/mem.c" || die "mem.c does not compile"
+say "built: $(ls "$work/ours" | tr '\n' ' ')"

@@ -19,6 +19,7 @@ members = [
     "guest/init/proto",
     "guest/program",
     "guest/kernel",
+    "headstart/bucket",
     "ingress/bin",
     "installer",
     "machine",

@@ -1,0 +1,20 @@
+#!/bin/bash
+# Goes on breaking things for as long as it is told to: takes a machine of one of the sizes, wakes it and breaks what is
+# drawn, as `drill` does, at a moment drawn as well while its memory comes. Every page of every machine is read back, and the
+# first that is wrong ends it.
+#   soak MINUTES GIB:MIB...     machines of GIB GiB, MIB MiB of it full
+# One line for each is added to $HEADSTART_WORK/soak.tsv.
+. "$(dirname "$0")/lib.sh"
+[ $# -ge 2 ] || { sed -n '2,/^\. /p' "$0" | sed -n 's/^# \{0,1\}//p' >&2; exit 2; }
+ends=$((SECONDS + $1 * 60))
+shift
+drawn=0
+while [ "$SECONDS" -lt "$ends" ]; do
+    size=$(shuf -n 1 -e "$@")
+    # All of it is here after about a second for each GiB.
+    moment=$(awk -v full="${size#*:}" -v seed="$RANDOM$RANDOM" 'BEGIN { srand(seed); printf "%.2f", rand() * full / 1024 }')
+    mapfile -t what < <(shuf -n 3 -e storage worker both away bucket hibernate capture)
+    MOMENT=$moment DRILLS=$work/soak.tsv "$here/drill" "$size" "${what[@]}" || die "after $drawn that went well, one of these did not, $moment s after the wake: ${what[*]}"
+    drawn=$((drawn + ${#what[@]}))
+done
+say "$drawn were broken at random moments, and every page of each was as it was written"

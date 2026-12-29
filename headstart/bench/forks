@@ -1,0 +1,70 @@
+#!/bin/bash
+# Starts machines from one capture of a running machine, all at once, on a server that has none of its memory, as when a
+# template is scaled out: times how long it is until the first of them answers a command, and until the last does. Then each
+# reads what it works with (SET pages, 2,000), and one of them every page.
+#   forks stock|ours ROUNDS MANY GIB:MIB     MANY machines a round, from one of GIB GiB with MIB MiB of it full; a server
+#                                            takes machines of about twice its own memory
+# One line for each round is added to $HEADSTART_WORK/forks.csv.
+. "$(dirname "$0")/lib.sh"
+[ $# = 4 ] || { sed -n '2,/^\. /p' "$0" | sed -n 's/^# \{0,1\}//p' >&2; exit 2; }
+which=$1 rounds=$2 many=$3 gib=${4%:*} mib=${4#*:}
+"$here/use" "$which" || exit 1
+results=$work/forks.csv
+[ -e "$results" ] || echo "virtax,gib,full_mib,round,machines,first_answers_s,last_answers_s,memory_here_s,wrong_pages,last_worked_s,each_answers_s" >"$results"
+times=$(mktemp -d)
+# However this ends, what it made is taken away again.
+gone() {
+    local machine
+    for machine in $(cat "$times"/*.machine 2>/dev/null); do removed "$machine"; done
+    for machine in $(cat "$times"/*.disk 2>/dev/null); do v disk remove "$machine" >/dev/null 2>&1; done
+    rm -f "$times"/*
+}
+trap 'gone; [ -z "${point:-}" ] || v point remove "$point" >/dev/null; rm -rf "$times"' EXIT
+
+machine_with "$gib" "$mib"
+point=$(j machine capture "$machine" --name template | jq -r .id)
+v point wait "$point" >/dev/null || die "the capture $point is not ready"
+disk=$(j point get "$point" | jq -r '.disks[0].disk // .disks[0].id // .disks[0]')
+net=$(j point get "$point" | jq -r '.shape.devices[] | select(.kind == "net") | .network')
+# The memory it was captured with goes from this server with it: the capture has it in the bucket.
+removed "$machine"
+
+# One machine started from the capture, over a disk of its own: when it answers, and what it works with.
+one() {
+    local machine worked
+    machine=$(j machine create "$2" --point "$point" --name "fork-$1" --net "eth0=$net" | jq -r '.id // empty')
+    [ -n "$machine" ] || die "no machine is made from the capture"
+    echo "$machine" >"$times/$1.machine"
+    rm "$times/$1.disk"
+    answers "$machine"
+    since "$at" >"$times/$1.answers"
+    worked=$(ask "$machine" set "${SET:-2000}")
+    since "$at" >"$times/$1.worked"
+    jq -r .wrong <<<"$worked" >"$times/$1.wrong"
+}
+for round in $(seq "$rounds"); do
+    disks=()
+    for nth in $(seq "$many"); do
+        copy=$(j disk copy "$disk" --name "fork-$nth" | jq -r .id)
+        echo "$copy" >"$times/$nth.disk"
+        v disk wait "$copy" >/dev/null || die "the copy $copy of the disk is not ready"
+        disks+=("$copy")
+    done
+    sleep 1
+    has_room "$gib"
+    at=$(now)
+    for nth in $(seq "$many"); do one "$nth" "${disks[nth - 1]}" & done
+    wait
+    [ "$(cat "$times"/*.wrong 2>/dev/null | grep -cx 0)" = "$many" ] || die "of $many machines not all answered, or not with what was written: $(grep -H . "$times"/*.wrong)"
+    first=$(sort -n "$times"/*.answers | head -1)
+    last=$(sort -n "$times"/*.answers | tail -1)
+    each=$(sort -n "$times"/*.answers | paste -sd ' ')
+    works=$(sort -n "$times"/*.worked | tail -1)
+    checked=$(WITHIN=600 ask "$(cat "$times/1.machine")" check)
+    wrong=$(jq -r .wrong <<<"$checked") || die "a machine does not say how its memory is: $checked"
+    whole=$(memory_here "$at")
+    say "$which, round $round: of $many machines of $gib GiB from one capture the first answers after $first s, the last after $last s, and all have read what they work with after $works s; memory here after $whole s; $wrong pages wrong"
+    echo "$which,$gib,$mib,$round,$many,$first,$last,$whole,$wrong,$works,$each" >>"$results"
+    [ "$wrong" = 0 ] || die "$wrong pages are not as they were written"
+    gone
+done

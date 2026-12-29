@@ -1,0 +1,51 @@
+#!/bin/bash
+# Starts the stand-in bucket on this machine, empty: virtax's own S3 store for tests behind virtax's own proxy, over TLS,
+# as slow and as far away as virtax's team models S3 (notes in worker/storage/bucket/harness), and carrying at most what a
+# 10 Gbit/s network does.
+#   bucket [SETTING=VALUE ...]           as median-ms=20; all of them are in headstart/bucket/src/main.rs
+#   bucket say [SETTING=VALUE ...]       changes them while it runs; what is not said goes back to what S3 does
+#   bucket at ADDRESS CERTIFICATE        uses one that runs on another machine instead, whose bucket-identity/certificate.pem
+#                                        this file is: the network between the two is then a real one
+#   bucket real NAME REGION              uses a bucket of Amazon S3 instead, of either kind, on an instance of EC2 whose role
+#                                        lets it read, write, delete and list there
+. "$(dirname "$0")/lib.sh"
+as_s3="median-ms=20 p99-ms=80 connection-mib=96 all-mib=1192"
+# This machine finds the bucket by its name and trusts its certificate from now on.
+known_at() {
+    sudo cp "$2" /usr/local/share/ca-certificates/headstart-bucket.crt || die "there is no certificate at $2"
+    quietly certificates sudo update-ca-certificates
+    sudo sed -i '/headstart\.test/d' /etc/hosts
+    echo "$1 pool.s3.headstart.test" | sudo tee -a /etc/hosts >/dev/null
+}
+# The machines of a cluster that is up are in the bucket it was made with.
+none_up() { ! made_here || die "the cluster here has its machines in its bucket: 'cluster down' first"; }
+case "${1:-}" in
+say)
+    shift
+    exec 3<>/dev/tcp/127.0.0.1/9444 || die "the stand-in bucket does not run on this machine"
+    echo "$as_s3 $*" >&3
+    head -n 1 <&3
+    exit 0 ;;
+at)
+    [ $# = 3 ] || die "bucket at ADDRESS CERTIFICATE"
+    known_at "$2" "$3"
+    rm -f "$real"
+    say "the stand-in bucket is the one at $2"
+    exit 0 ;;
+real)
+    [ $# = 3 ] || die "bucket real NAME REGION"
+    none_up
+    echo "$2 $3" >"$real"
+    say "the bucket is $2 of Amazon S3 in $3"
+    exit 0 ;;
+esac
+none_up
+rm -f "$real"
+sudo systemctl stop headstart-bucket 2>/dev/null
+sudo systemctl reset-failed headstart-bucket 2>/dev/null
+sudo systemd-run --quiet --collect --unit=headstart-bucket --uid="$(id -u)" --working-directory="$work" -p LimitNOFILE=100000 \
+    "$work/ours/headstart-bucket" --at "$(address):9443" $as_s3 "$@" || die "the stand-in bucket does not start"
+for _ in $(seq 100); do [ -s "$work/bucket-identity/certificate.pem" ] && (exec 3<>/dev/tcp/127.0.0.1/9444) 2>/dev/null && break; sleep 0.1; done
+systemctl is-active --quiet headstart-bucket || { sudo journalctl -u headstart-bucket -n 20 --no-pager >&2; die "the stand-in bucket does not run"; }
+known_at "$(address)" "$work/bucket-identity/certificate.pem"
+say "the stand-in bucket runs"
