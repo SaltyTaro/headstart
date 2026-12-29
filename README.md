@@ -2,6 +2,8 @@
 
 **Virtax machines that start before their memory has arrived.**
 
+[Watch it run (2:45)](https://youtu.be/TtqZABUUlUA): the same machines wake on virtax's release and on Headstart, and the storage server is killed halfway.
+
 When a hibernated machine wakes on a server that doesn't have its memory, or a machine is started from a capture
 there, [virtax](https://github.com/boxd-sh/virtax) 0.1.22 first brings *all* of that memory from the storage pool, and
 starts the machine then. The bigger the machine, the longer the wait: 7.9 seconds for 6 GiB over a 10 Gbit/s network.
