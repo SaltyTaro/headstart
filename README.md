@@ -236,6 +236,9 @@ emulation of arm64. virtax has [left it out there](https://github.com/boxd-sh/vi
   [measured](https://docs.virtax.dev/internals/performance) 0.09 s for a machine of 2 GiB over NVMe/TCP, and 0.56 to 1.01 s for
   bringing 4 GiB from S3 to a server that gets 61 Gbit/s. And all of the memory is here no sooner than before: the network sets
   that time.
+- **On a small server all of the memory is here later than before.** [On GitHub's](https://github.com/SaltyTaro/headstart/actions/runs/52493651005),
+  with 4 processors and the bucket on the same machine, that took 4.6 s instead of 3.1 for the machine of 4 GiB, which already runs
+  and reads its memory meanwhile. It had read all of it after 6.0 s instead of 6.7.
 - **On arm64 a vCPU stands still while it waits for a page,** as KVM has no asynchronous page faults there. And such a machine can
   be paused only once the page is here.
 - **Live moves are as they were:** the memory goes ahead of the switch, and a machine whose own memory is still on its way is
