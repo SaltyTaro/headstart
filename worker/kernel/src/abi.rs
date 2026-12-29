@@ -2,7 +2,7 @@ pub const NAME_SIZE: usize = 64;
 pub const PATH_SIZE: usize = 4096;
 pub const MOST_LAYERS: usize = 64;
 /// The number of this ABI, as abi.h and abi.zig say it.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 pub type Name = [u8; NAME_SIZE];
 pub type Path = [u8; PATH_SIZE];
@@ -175,13 +175,36 @@ pub struct Open {
     pub layer: Name,
     pub size: u64,
     pub failure: u32,
-    pub reserved: u32,
+    pub partly: u32,
 }
 
 #[repr(C)]
 pub struct Runs {
     pub runs: u64,
     pub capacity: u64,
+    pub count: u64,
+}
+
+#[repr(C)]
+pub struct Expect {
+    pub runs: u64,
+    pub count: u64,
+}
+
+/// Which of the 64 pages from `first` on a layer has, a bit for each, and of
+/// which of the others it does not say.
+#[repr(C)]
+pub struct Has {
+    pub first: u64,
+    pub has: u64,
+    pub unsaid: u64,
+}
+
+#[repr(C)]
+pub struct Wanted {
+    pub pages: u64,
+    pub capacity: u64,
+    pub wait_ms: u64,
     pub count: u64,
 }
 
@@ -233,6 +256,16 @@ pub struct Regions {
 }
 
 #[repr(C)]
+pub struct Trail {
+    pub region: Name,
+    pub pages: u64,
+    pub capacity: u64,
+    pub count: u64,
+    pub failure: u32,
+    pub unmap: u32,
+}
+
+#[repr(C)]
 pub struct Take {
     pub memory: Name,
     pub size: u64,
@@ -259,6 +292,7 @@ nix::ioctl_readwrite!(merge, b'x', 13, Merge);
 nix::ioctl_readwrite!(read, b'x', 14, Read);
 nix::ioctl_readwrite!(write, b'x', 15, Write);
 nix::ioctl_readwrite!(regions, b'x', 16, Regions);
+nix::ioctl_readwrite!(trail, b'x', 17, Trail);
 nix::ioctl_readwrite!(take, b'x', 1, Take);
 nix::ioctl_readwrite!(release, b'x', 2, Release);
 nix::ioctl_none!(seal, b'x', 3);
@@ -266,6 +300,9 @@ nix::ioctl_readwrite!(outgoing, b'x', 1, Open);
 nix::ioctl_readwrite!(incoming, b'x', 2, Open);
 nix::ioctl_readwrite!(pages, b'x', 3, Runs);
 nix::ioctl_none!(finish, b'x', 4);
+nix::ioctl_readwrite!(expect, b'x', 5, Expect);
+nix::ioctl_readwrite!(wanted, b'x', 6, Wanted);
+nix::ioctl_readwrite!(has, b'x', 7, Has);
 
 /// # Safety
 /// The type is made only of integers and arrays of them, so that all zeroes is a valid value.
@@ -285,5 +322,5 @@ macro_rules! plain {
 
 plain!(
     Import, Create, Export, Map, Freeze, Merge, Read, Write, Written, Receive, Holds, Remove,
-    Forget, PutAway, Held, Open, Runs, Take, Listed, Regions
+    Forget, PutAway, Held, Open, Runs, Take, Listed, Regions, Trail
 );

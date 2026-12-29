@@ -1,3 +1,4 @@
+#include <linux/sched/signal.h>
 #include <linux/sched/task_stack.h>
 
 #include "virtax.h"
@@ -24,9 +25,14 @@ u32 virtax_fault_waiting(struct vm_fault *vmf)
 	return vmf->flags & FAULT_FLAG_RETRY_NOWAIT ? 2 : 1;
 }
 
-/* Drops the fault's lock (its VMA's, or the mmap_lock), as filemap does before it waits. */
+/*
+ * Drops the fault's lock (its VMA's, or the mmap_lock), as filemap does before
+ * it waits. The mapping may go then, and with it the file that kept the module:
+ * it is held until the fault has answered (virtax_memory_fault).
+ */
 void virtax_fault_release(struct vm_fault *vmf)
 {
+	__module_get(THIS_MODULE);
 	release_fault_lock(vmf);
 }
 
@@ -38,6 +44,55 @@ u32 virtax_fault_retry(void)
 u32 virtax_fault_nopage(void)
 {
 	return VM_FAULT_NOPAGE;
+}
+
+/* Whether a wait of the fault's may end for any signal, not only one that kills. */
+bool virtax_fault_interruptible(struct vm_fault *vmf)
+{
+	return vmf->flags & FAULT_FLAG_INTERRUPTIBLE;
+}
+
+/* Whether it is a kernel thread that faults: no signal ends a wait of its. */
+bool virtax_fault_by_kthread(void)
+{
+	return current->flags & PF_KTHREAD;
+}
+
+/*
+ * Whether the fault is a kernel thread's for a process that is killed or has
+ * no task left: KVM faults pages in on threads of its own while a processor
+ * does something else, and a virtual machine's end waits for them, as may a
+ * processor's own thread that is to end. No signal reaches them, so a page
+ * that does not come would hold the process's end up for as long. A kernel
+ * built without memory cgroups does not say whose memory it is: there it does.
+ */
+bool virtax_fault_abandoned(struct vm_fault *vmf)
+{
+	bool abandoned = false;
+#ifdef CONFIG_MEMCG
+	struct task_struct *owner;
+
+	if (!virtax_fault_by_kthread())
+		return false;
+	rcu_read_lock();
+	owner = rcu_dereference(vmf->vma->vm_mm->owner);
+	abandoned = !owner || (READ_ONCE(owner->flags) & PF_EXITING) || fatal_signal_pending(owner);
+	rcu_read_unlock();
+#endif
+	return abandoned;
+}
+
+/*
+ * Whether the fault is KVM's that has a page brought while the processor that
+ * needs it does something else (async_pf_execute): made from a work queue, on
+ * the memory of another process, and always as for a write, whatever the
+ * processor does with the page. What it answers goes unread: the processor
+ * faults again itself, as it needs the page. The fault's own flags do not say
+ * whose memory it is on: page_mkwrite is called with others.
+ */
+bool virtax_fault_ahead(struct vm_fault *vmf)
+{
+	return (current->flags & PF_WQ_WORKER) && vmf->vma->vm_mm != current->mm;
 }
 
 /*
@@ -149,11 +204,15 @@ static inline void virtax_stack_seen(unsigned long top)
 static vm_fault_t virtax_memory_fault(struct vm_fault *vmf)
 {
 	unsigned long marked = virtax_stack_mark();
+	bool waits = virtax_fault_waiting(vmf) == 1;
 	vm_fault_t answer = virtax_installed(virtax_fault(virtax_taken_memory(vmf->vma->vm_file), vmf->pgoff, vmf,
 							  vmf->flags & FAULT_FLAG_WRITE, NULL),
 					     true);
 
 	virtax_stack_seen(marked);
+	/* It waited with its lock dropped: virtax_fault_release held the module. */
+	if (waits && (answer & VM_FAULT_RETRY))
+		module_put(THIS_MODULE);
 	return answer;
 }
 

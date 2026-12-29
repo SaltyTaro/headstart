@@ -29,6 +29,13 @@ bool virtax_page_mapped(struct page *page)
 	return folio_mapped(page_folio(page));
 }
 
+/* What is at `at`, loaded after whatever this processor loaded before. */
+u32 virtax_loaded_after(const u32 *at)
+{
+	smp_rmb();
+	return READ_ONCE(*at);
+}
+
 struct page *virtax_zero_page(void)
 {
 	return virtax_zero;

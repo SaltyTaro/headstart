@@ -45,7 +45,7 @@ static long virtax_storage_bind(struct file *file, unsigned long argument, bool 
 	handle = kzalloc(sizeof(*handle), GFP_KERNEL);
 	if (!handle)
 		return -ENOMEM;
-	answer = virtax_storage_open(open.layer, incoming, &layer, &size);
+	answer = virtax_storage_open(open.layer, incoming, open.partly, &layer, &size);
 	if (answer < 0) {
 		kfree(handle);
 		return answer;
@@ -68,10 +68,81 @@ static long virtax_storage_bind(struct file *file, unsigned long argument, bool 
 	return copy_to_user((void __user *)argument, &open, sizeof(open)) ? -EFAULT : 0;
 }
 
+/* The runs of pages told ahead are copied from the caller this many at a time. */
+#define VIRTAX_RUNS_AT_ONCE (PAGE_SIZE / sizeof(struct virtax_run))
+/* The most asked-for pages one call takes. */
+#define VIRTAX_WANTED_AT_ONCE 256
+
+static long virtax_storage_tell(struct virtax_handle *handle, unsigned long argument)
+{
+	struct virtax_expect expect;
+	struct virtax_run *runs;
+	void *coming;
+	u64 end = 0;
+	u64 done;
+	long answer = 0;
+
+	if (copy_from_user(&expect, (void __user *)argument, sizeof(expect)))
+		return -EFAULT;
+	runs = kmalloc_array(VIRTAX_RUNS_AT_ONCE, sizeof(*runs), GFP_KERNEL);
+	if (!runs)
+		return -ENOMEM;
+	/* Taken over by the layer, or given back, below. */
+	coming = virtax_coming_new(handle->layer);
+	if (!coming) {
+		kfree(runs);
+		return -ENOMEM;
+	}
+	for (done = 0; done < expect.count && !answer; done += VIRTAX_RUNS_AT_ONCE) {
+		u64 many = min_t(u64, expect.count - done, VIRTAX_RUNS_AT_ONCE);
+
+		if (copy_from_user(runs, (struct virtax_run __user *)(uintptr_t)expect.runs + done, many * sizeof(*runs)))
+			answer = -EFAULT;
+		else
+			answer = virtax_coming_tell(coming, runs, many, &end);
+		cond_resched();
+	}
+	kfree(runs);
+	if (answer) {
+		virtax_coming_free(coming);
+		return answer;
+	}
+	/* With no write under way: what the layer has is counted, and stays as it is from then on. */
+	down_write(&handle->finishing);
+	answer = handle->finished ? -EPERM : virtax_storage_expect(handle->layer, coming);
+	up_write(&handle->finishing);
+	if (answer)
+		virtax_coming_free(coming);
+	return answer;
+}
+
+static long virtax_storage_take_wanted(struct virtax_handle *handle, unsigned long argument)
+{
+	struct virtax_wanted wanted;
+	u64 *pages;
+	long answer;
+
+	if (copy_from_user(&wanted, (void __user *)argument, sizeof(wanted)))
+		return -EFAULT;
+	wanted.capacity = min_t(u64, wanted.capacity, VIRTAX_WANTED_AT_ONCE);
+	if (!wanted.capacity)
+		return -EINVAL;
+	pages = kmalloc_array(wanted.capacity, sizeof(*pages), GFP_KERNEL);
+	if (!pages)
+		return -ENOMEM;
+	answer = virtax_storage_wanted(handle->layer, pages, wanted.capacity, wanted.wait_ms, &wanted.count);
+	if (!answer && (copy_to_user((void __user *)(uintptr_t)wanted.pages, pages, wanted.count * sizeof(*pages)) ||
+			copy_to_user((void __user *)argument, &wanted, sizeof(wanted))))
+		answer = -EFAULT;
+	kfree(pages);
+	return answer;
+}
+
 static long virtax_storage_unlocked_ioctl(struct file *file, unsigned int command, unsigned long argument)
 {
 	struct virtax_handle *handle = READ_ONCE(file->private_data);
 	struct virtax_runs runs;
+	struct virtax_has has;
 	long answer;
 
 	switch (command) {
@@ -80,7 +151,7 @@ static long virtax_storage_unlocked_ioctl(struct file *file, unsigned int comman
 	case VIRTAX_STORAGE_INCOMING:
 		return virtax_storage_bind(file, argument, true);
 	case VIRTAX_STORAGE_PAGES:
-		if (!handle || handle->incoming)
+		if (!handle)
 			return -EINVAL;
 		if (copy_from_user(&runs, (void __user *)argument, sizeof(runs)))
 			return -EFAULT;
@@ -93,10 +164,26 @@ static long virtax_storage_unlocked_ioctl(struct file *file, unsigned int comman
 		if (!handle || !handle->incoming)
 			return -EINVAL;
 		down_write(&handle->finishing);
-		handle->finished = true;
-		virtax_storage_finish(handle->layer);
+		answer = virtax_storage_finish(handle->layer);
+		if (!answer)
+			handle->finished = true;
 		up_write(&handle->finishing);
-		return 0;
+		return answer;
+	case VIRTAX_STORAGE_EXPECT:
+		if (!handle || !handle->incoming)
+			return -EINVAL;
+		return virtax_storage_tell(handle, argument);
+	case VIRTAX_STORAGE_WANTED:
+		if (!handle || !handle->incoming)
+			return -EINVAL;
+		return virtax_storage_take_wanted(handle, argument);
+	case VIRTAX_STORAGE_HAS:
+		if (!handle || handle->incoming)
+			return -EINVAL;
+		if (copy_from_user(&has, (void __user *)argument, sizeof(has)))
+			return -EFAULT;
+		virtax_storage_has(handle->layer, has.first, &has.has, &has.unsaid);
+		return copy_to_user((void __user *)argument, &has, sizeof(has)) ? -EFAULT : 0;
 	default:
 		return -ENOTTY;
 	}
@@ -151,7 +238,7 @@ static ssize_t virtax_storage_read(struct file *file, char __user *to, size_t co
 			unsigned long left;
 
 			if (!pages[at]) {
-				failed = -ENODATA;
+				failed = virtax_storage_lacks(handle->layer, first + at);
 				break;
 			}
 			address = kmap_local_page(pages[at]);
@@ -186,7 +273,9 @@ struct virtax_laying {
 /*
  * Copies the caller's bytes into pages outside any lock of the layer, a run
  * at a time, then lays the run's new pages into the layer in one pass (each
- * page laid once, every other freed), instead of laying page after page.
+ * page laid once, every other freed), instead of laying page after page. The
+ * bytes of a page that stays as it is (NULL from virtax_storage_ready) are
+ * passed over.
  */
 static ssize_t virtax_storage_write(struct file *file, const char __user *from, size_t count, loff_t *position)
 {
@@ -205,6 +294,11 @@ static ssize_t virtax_storage_write(struct file *file, const char __user *from, 
 		up_read(&handle->finishing);
 		kfree(run);
 		return -EPERM;
+	}
+	if (virtax_storage_told(handle->layer) && ((*position | count) & (PAGE_SIZE - 1))) {
+		up_read(&handle->finishing);
+		kfree(run);
+		return -EINVAL;
 	}
 	while (done < count) {
 		u64 at = *position + done;
@@ -226,9 +320,16 @@ static ssize_t virtax_storage_write(struct file *file, const char __user *from, 
 		while (copied < bytes) {
 			u64 within = (offset + copied) & (PAGE_SIZE - 1);
 			u64 length = min_t(u64, PAGE_SIZE - within, bytes - copied);
-			void *address = kmap_local_page(run->pages[(offset + copied) >> PAGE_SHIFT]);
-			unsigned long left = copy_from_user(address + within, from + done + copied, length);
+			struct page *into = run->pages[(offset + copied) >> PAGE_SHIFT];
+			unsigned long left;
+			void *address;
 
+			if (!into) {
+				copied += length;
+				continue;
+			}
+			address = kmap_local_page(into);
+			left = copy_from_user(address + within, from + done + copied, length);
 			kunmap_local(address);
 			if (left) {
 				failed = -EFAULT;

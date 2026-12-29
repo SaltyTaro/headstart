@@ -277,14 +277,16 @@ struct page *virtax_store_offer(struct xarray *store, u64 index, struct page *pa
  * every changer of an entry. A put-away page this write covers only in
  * part (its other bytes are in the slot), a mark or the zero page (which
  * no layer being handed in holds) fails the write there. `*laid` says how
- * many of the pages were dealt with.
+ * many of the pages were dealt with, and `*added` how many of those the
+ * store had nothing for before, in memory or put away.
  */
 int virtax_store_lay(struct xarray *store, u64 first, u64 count, struct page **pages, bool *fresh,
-		     u64 offset, u64 bytes, u64 *laid)
+		     u64 offset, u64 bytes, u64 *laid, u64 *added)
 {
 	XA_STATE(xas, store, first);
 	u64 at = 0;
 	u64 counted = 0;
+	u64 replaced = 0;
 	int failed = 0;
 
 	do {
@@ -310,6 +312,7 @@ int virtax_store_lay(struct xarray *store, u64 first, u64 count, struct page **p
 						break;
 					fresh[at] = false;
 					counted++;
+					replaced++;
 					virtax_away_counted(store, -1);
 					virtax_away_free_slot(slot - 1);
 					continue;
@@ -342,6 +345,7 @@ int virtax_store_lay(struct xarray *store, u64 first, u64 count, struct page **p
 		failed = xas_error(&xas) ?: -ENOMEM;
 	virtax_holds(store, counted);
 	*laid = at;
+	*added = counted - replaced;
 	return failed;
 }
 

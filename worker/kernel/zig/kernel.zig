@@ -11,6 +11,8 @@ pub const E = struct {
     pub const NOTTY = 25;
     pub const NOSPC = 28;
     pub const INTR = 4;
+    pub const NODATA = 61;
+    pub const STALE = 116;
 };
 
 pub const Page = opaque {};
@@ -18,12 +20,16 @@ pub const Store = opaque {};
 pub const File = opaque {};
 pub const Inode = opaque {};
 pub const Buckets = opaque {};
+pub const Waits = opaque {};
 pub const VmFault = opaque {};
 
 pub const parallel = struct {
     pub const Part = *const fn (*anyopaque, u32, u32) callconv(.c) void;
     extern fn virtax_parallel(work: Part, context: *anyopaque, parts: u32) void;
+    extern fn virtax_loaded_after(at: *const u32) u32;
     pub const run = virtax_parallel;
+    /// What is at `at`, loaded after whatever was loaded before.
+    pub const loadedAfter = virtax_loaded_after;
 };
 
 pub const heap = struct {
@@ -73,7 +79,7 @@ pub const store = struct {
     extern fn virtax_store_get(of: *Store, index: u64) ?*Page;
     extern fn virtax_store_absent(of: *Store, index: u64) bool;
     extern fn virtax_store_offer(of: *Store, index: u64, offered: *Page, failed: *c_int) ?*Page;
-    extern fn virtax_store_lay(of: *Store, first: u64, count: u64, pages: [*]*Page, fresh: [*]bool, offset: u64, bytes: u64, laid: *u64) c_int;
+    extern fn virtax_store_lay(of: *Store, first: u64, count: u64, pages: [*]?*Page, fresh: [*]bool, offset: u64, bytes: u64, laid: *u64, added: *u64) c_int;
     pub const lay = virtax_store_lay;
     extern fn virtax_store_mark_absent(of: *Store, index: u64) void;
     extern fn virtax_store_take(of: *Store, index: u64) ?*Page;
@@ -114,6 +120,17 @@ pub const store = struct {
     /// the store has neither), from one look: never `get` then `entry`, as a
     /// page brought back between them is in neither.
     pub const look = virtax_store_look;
+
+    /// What a store has at an index: its page; or, put away, its whole entry;
+    /// or nothing.
+    pub const Found = union(enum) { page: *Page, away: u64, nothing };
+
+    /// As `look`, its two answers in one.
+    pub fn find(of: *Store, index: u64) Found {
+        var put_away: u64 = 0;
+        if (virtax_store_look(of, index, &put_away)) |found| return .{ .page = found };
+        return if (put_away != 0) .{ .away = put_away } else .nothing;
+    }
     pub const putAway = virtax_store_put_away;
     pub const bring = virtax_store_bring;
     pub const drop = virtax_store_drop;
@@ -193,12 +210,40 @@ pub const inode = struct {
     pub const protect = virtax_protect;
 };
 
+/// Who waits on a layer still being handed in (c/waits.c).
+pub const waits = struct {
+    extern fn virtax_waits_new() ?*Waits;
+    extern fn virtax_waits_free(of: *Waits) void;
+    extern fn virtax_waits_laid(of: *Waits, first: u64, count: u64) void;
+    extern fn virtax_waits_again(of: *Waits) void;
+    extern fn virtax_waits_asked(of: *Waits) void;
+    extern fn virtax_waits_wait(of: *Waits, layer: *const anyopaque, index: u64, interruptible: bool) c_int;
+    extern fn virtax_waits_asks(of: *Waits) u64;
+    extern fn virtax_waits_serve(of: *Waits, seen: u64, ms: u64) c_int;
+    pub const new = virtax_waits_new;
+    pub const free = virtax_waits_free;
+    pub const laid = virtax_waits_laid;
+    pub const again = virtax_waits_again;
+    pub const asked = virtax_waits_asked;
+    pub const wait = virtax_waits_wait;
+    pub const asks = virtax_waits_asks;
+    pub const serve = virtax_waits_serve;
+};
+
 /// How a fault that must wait for room may wait, and its answers.
 pub const fault = struct {
     extern fn virtax_fault_waiting(fault: *VmFault) u32;
     extern fn virtax_fault_release(fault: *VmFault) void;
     extern fn virtax_fault_retry() u32;
     extern fn virtax_fault_nopage() u32;
+    extern fn virtax_fault_interruptible(fault: *VmFault) bool;
+    extern fn virtax_fault_abandoned(fault: *VmFault) bool;
+    extern fn virtax_fault_by_kthread() bool;
+    extern fn virtax_fault_ahead(fault: *VmFault) bool;
+    pub const isInterruptible = virtax_fault_interruptible;
+    pub const isAbandoned = virtax_fault_abandoned;
+    pub const isKernelThread = virtax_fault_by_kthread;
+    pub const isAhead = virtax_fault_ahead;
     pub const Waiting = enum(u32) { in_place = 0, after_release = 1, not_at_all = 2 };
     pub fn waiting(of: *VmFault) Waiting {
         return @fromBackingInt(@intCast(virtax_fault_waiting(of)));

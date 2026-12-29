@@ -11,6 +11,13 @@ pub struct Pages {
 }
 
 impl Pages {
+    pub(crate) fn encode(&self) -> abi::Pages {
+        abi::Pages {
+            from: self.from.0,
+            size: self.size.0,
+        }
+    }
+
     pub(crate) fn decode(run: &abi::Pages) -> Self {
         Self {
             from: Bytes(run.from),

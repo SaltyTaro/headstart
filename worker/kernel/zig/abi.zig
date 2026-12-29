@@ -2,7 +2,7 @@ pub const name_size = 64;
 pub const path_size = 4096;
 pub const most_layers = 64;
 /// The number of this ABI, as abi.h and src/abi.rs say it.
-pub const version: u32 = 2;
+pub const version: u32 = 3;
 
 pub const Name = [name_size]u8;
 pub const Path = [path_size]u8;
@@ -194,17 +194,54 @@ pub const Regions = extern struct {
     total: u64,
 };
 
+/// The order in which a region's machine first touched its memory, by pages
+/// (Trail.zig): each a page's number and one, or nought. With no capacity it
+/// is forgotten, and starts afresh; with `unmap` all of the region is unmapped
+/// after that, as a page that is mapped is touched unseen.
+pub const Trail = extern struct {
+    region: Name,
+    pages: u64,
+    capacity: u64,
+    count: u64,
+    failure: Failure,
+    unmap: u32,
+};
+
+/// With `partly` a layer that is read may be one not all of which is here yet
+/// (storage.zig); a module that does not know it refuses such a layer.
 pub const Open = extern struct {
     layer: Name,
     size: u64,
     failure: Failure,
-    reserved: u32,
+    partly: u32,
 };
 
 pub const Runs = extern struct {
     runs: u64,
     capacity: u64,
     count: u64,
+};
+
+/// What a layer being handed in will have, told ahead of its pages.
+pub const Expect = extern struct {
+    runs: u64,
+    count: u64,
+};
+
+/// The pages faults ask for of a layer still to come.
+pub const Wanted = extern struct {
+    pages: u64,
+    capacity: u64,
+    wait_ms: u64,
+    count: u64,
+};
+
+/// Which of the 64 pages from `first` on a layer has, a bit for each, and of
+/// which of the others it does not say (storage.zig).
+pub const Has = extern struct {
+    first: u64,
+    has: u64,
+    unsaid: u64,
 };
 
 pub const Take = extern struct {
@@ -241,6 +278,7 @@ pub const control = struct {
     pub const read = readWrite(14, Read);
     pub const write = readWrite(15, Write);
     pub const regions = readWrite(16, Regions);
+    pub const trail = readWrite(17, Trail);
 };
 
 pub const memory = struct {
@@ -252,10 +290,13 @@ pub const storage = struct {
     pub const incoming = readWrite(2, Open);
     pub const pages = readWrite(3, Runs);
     pub const finish = plain(4);
+    pub const expect = readWrite(5, Expect);
+    pub const wanted = readWrite(6, Wanted);
+    pub const has = readWrite(7, Has);
 };
 
 comptime {
-    for (.{ Import, Create, Export, Map, Freeze, Merge, Read, Write, Written, Receive, Holds, Remove, Forget, PutAway, Held, Open, Runs, Take }) |T| {
+    for (.{ Import, Create, Export, Map, Freeze, Merge, Read, Write, Written, Receive, Holds, Remove, Forget, PutAway, Held, Trail, Open, Runs, Expect, Wanted, Has, Take }) |T| {
         if (@sizeOf(T) >= 1 << 14) @compileError("an ioctl argument must stay under 16 KiB");
     }
 }

@@ -6,6 +6,7 @@ const names = @import("names.zig");
 const Chain = @import("Chain.zig");
 const Layer = @import("Layer.zig");
 const Memory = @import("Memory.zig");
+const Trail = @import("Trail.zig");
 
 const Region = @This();
 
@@ -15,6 +16,7 @@ chain: *Chain,
 written: [*]u64,
 writable: [*]u64,
 words: u64,
+trail: Trail,
 table: *kernel.Buckets,
 memory: ?*Memory,
 pins: u32,
@@ -27,6 +29,8 @@ listing: u32,
 /// lock, so that a map, under that lock too, never makes the region part of a
 /// memory while one of them lays.
 writing: u32,
+/// How many are unmapping all of it (`zapAll`), with no bucket held.
+unmapping: u32,
 at: u64,
 next: ?*Region,
 sibling: ?*Region,
@@ -54,6 +58,8 @@ pub fn create(under: []const *Layer, name: abi.Name, pages: u64) error{OutOfMemo
     errdefer kernel.heap.free(chain);
     const written = kernel.heap.words(2 * words) orelse return error.OutOfMemory;
     errdefer kernel.heap.free(written);
+    const trail = Trail.create(pages) orelse return error.OutOfMemory;
+    errdefer trail.free();
     const table = kernel.lock.newBuckets(buckets) orelse return error.OutOfMemory;
     errdefer kernel.lock.freeBuckets(table);
     const region = kernel.heap.make(Region) orelse return error.OutOfMemory;
@@ -73,11 +79,13 @@ pub fn create(under: []const *Layer, name: abi.Name, pages: u64) error{OutOfMemo
         .written = written,
         .writable = written + words,
         .words = words,
+        .trail = trail,
         .table = table,
         .memory = null,
         .pins = 0,
         .listing = 0,
         .writing = 0,
+        .unmapping = 0,
         .at = 0,
         .next = all,
         .sibling = null,
@@ -96,6 +104,7 @@ pub fn destroy(region: *Region) void {
     own.unlistLater();
     kernel.heap.free(chain);
     kernel.lock.freeBuckets(region.table);
+    region.trail.free();
     kernel.heap.free(region.written);
     kernel.heap.free(region);
 }
@@ -122,9 +131,34 @@ pub fn describe(region: *const Region, into: *abi.Region) void {
 /// Unmaps pages of the region everywhere. Called with the bucket of every
 /// page it unmaps held: a fault that copies a page up asks, under that bucket,
 /// whether the page below is still mapped, and the kernel counts a page
-/// unmapped before the processors are told to let go of it.
+/// unmapped before the processors are told to let go of it. Only `zapAll`
+/// does without, and says so (`isSeen`).
 pub fn zap(region: *const Region, first: u64, count: u64) void {
     if (region.memory) |memory| kernel.inode.zap(memory.inode, region.firstPage() + first, count);
+}
+
+/// Unmaps the whole region, a stretch at a time, so that the machine, whose
+/// faults on a stretch wait while that is unmapped, is not held up for long.
+/// A stretch is many groups of pages, and none of their buckets is held: a
+/// fault may come to one of them meanwhile (`isSeen`). The region is pinned.
+pub fn zapAll(region: *Region) void {
+    _ = @atomicRmw(u32, &region.unmapping, .Add, 1, .seq_cst);
+    defer _ = @atomicRmw(u32, &region.unmapping, .Sub, 1, .seq_cst);
+    var first: u64 = 0;
+    while (first < region.pages) : (first += zapped_at_once) {
+        region.zap(first, @min(zapped_at_once, region.pages - first));
+    }
+}
+
+/// 128 MiB.
+const zapped_at_once = 1 << 15;
+
+/// Whether `page`, which another takes the place of, may still be read where
+/// it was mapped. While others are unmapped with it a page that is mapped no
+/// more may be, for a while: processors are told to forget their mappings of
+/// all that is unmapped at once only at the end.
+pub fn isSeen(region: *const Region, page: *kernel.Page) bool {
+    return kernel.page.isMapped(page) or kernel.parallel.loadedAfter(&region.unmapping) != 0;
 }
 
 /// Held while pages are laid into the region without the module's lock: a

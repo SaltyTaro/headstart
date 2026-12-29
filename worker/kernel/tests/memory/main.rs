@@ -3,6 +3,7 @@
 mod abi;
 mod away;
 mod bringing;
+mod coming;
 mod common;
 mod dirty;
 mod fault_lock;
@@ -22,4 +23,8 @@ mod moving;
 mod reading;
 mod release;
 mod removal;
+mod schedules;
 mod storage_device;
+mod together;
+mod trail;
+mod waiting;

@@ -2,11 +2,13 @@ const abi = @import("abi.zig");
 const kernel = @import("kernel.zig");
 const list = @import("list.zig");
 const Away = @import("Away.zig");
+const Coming = @import("Coming.zig");
 
 const Layer = @This();
 
 pub const Origin = enum { file, received, kept };
-pub const Error = error{ OutOfMemory, Unreadable };
+/// ToCome: the layer will have the page and does not yet ([`Coming`]).
+pub const Error = error{ OutOfMemory, Unreadable, ToCome };
 
 name: abi.Name,
 is: abi.Is,
@@ -19,6 +21,9 @@ filling: bool,
 /// How many merges are bringing back this layer's pages and will make them
 /// one layer: eviction leaves its pages for them meanwhile.
 merging: u32,
+/// What the layer will have, once told ahead of its pages: from then on it
+/// may go under a region though it is not whole. Kept as long as the layer.
+coming: ?*Coming,
 listed: bool,
 touched: [*]u64,
 under: u32,
@@ -60,6 +65,7 @@ pub fn create(name: abi.Name, is: abi.Is, origin: Origin, pages: u64) ?*Layer {
         .whole = origin != .received,
         .filling = false,
         .merging = 0,
+        .coming = null,
         .listed = true,
         .touched = touched,
         .under = 0,
@@ -83,24 +89,36 @@ pub fn put(layer: *Layer) void {
 fn free(layer: *Layer) void {
     kernel.store.free(layer.store);
     if (layer.file) |file| kernel.file.close(file);
+    if (layer.coming) |coming| coming.free();
     kernel.heap.free(layer.touched);
     kernel.heap.free(layer);
 }
 
 pub fn unlist(layer: *Layer) void {
-    list.unlink(Layer, "next", &all, layer);
-    @atomicStore(bool, &layer.listed, false, .release);
-    Away.unlisted(layer);
+    layer.leave();
     layer.put();
 }
 
 /// As [`unlist`], under the module's lock, its last reference dropped only
 /// once the lock is released.
 pub fn unlistLater(layer: *Layer) void {
+    layer.leave();
+    layer.putLater();
+}
+
+fn leave(layer: *Layer) void {
     list.unlink(Layer, "next", &all, layer);
     @atomicStore(bool, &layer.listed, false, .release);
     Away.unlisted(layer);
-    layer.putLater();
+    layer.changed();
+}
+
+/// Wakes everyone who waits on what is still to come of the layer, as nothing
+/// more does.
+fn changed(layer: *const Layer) void {
+    const coming = layer.told() orelse return;
+    kernel.waits.again(coming.waits);
+    kernel.waits.asked(coming.waits);
 }
 
 /// Drops a reference to `layer` under the module's lock: the last one
@@ -157,6 +175,52 @@ pub fn isWhole(layer: *const Layer) bool {
 
 pub fn markWhole(layer: *Layer) void {
     @atomicStore(bool, &layer.whole, true, .release);
+    layer.changed();
+}
+
+/// What is still to come of the layer, if it was told; null once it is whole.
+pub fn stillComing(layer: *const Layer) ?*Coming {
+    if (layer.isWhole()) return null;
+    return layer.told();
+}
+
+/// Whether the layer may go under a region: whole, or its pages told ahead,
+/// which stays so as it becomes whole meanwhile.
+pub fn isReady(layer: *const Layer) bool {
+    return layer.isWhole() or layer.told() != null;
+}
+
+/// Whether the layer has the page at `index`, in memory or put away.
+pub fn isThere(layer: *const Layer, index: u64) bool {
+    return kernel.store.find(layer.store, index) != .nothing;
+}
+
+/// What the layer has at `index` (put away, its whole entry), or that it does
+/// not have that yet.
+pub const Has = union(enum) { page: *kernel.Page, away: u64, to_come, nothing };
+
+/// What is still to come is read before the pages: a layer found whole had
+/// them all laid before, and a page laid meanwhile is found.
+pub fn has(layer: *const Layer, index: u64) Has {
+    const coming = layer.stillComing();
+    return switch (kernel.store.find(layer.store, index)) {
+        .page => |page| .{ .page = page },
+        .away => |entry| .{ .away = entry },
+        .nothing => if (coming != null and coming.?.has(index)) .to_come else .nothing,
+    };
+}
+
+/// What was told of the layer ahead of its pages, whether or not all came.
+pub fn told(layer: *const Layer) ?*Coming {
+    return @atomicLoad(?*Coming, &layer.coming, .acquire);
+}
+
+/// The `count` pages from `first` on were laid into the layer, `new` of them
+/// for the first time: the faults that wait for one of them go on.
+pub fn laid(layer: *Layer, first: u64, count: u64, new: u64) void {
+    const coming = layer.told() orelse return;
+    coming.landed(new);
+    kernel.waits.laid(coming.waits, first, count);
 }
 
 pub fn keep(layer: *Layer, index: u64, page: *kernel.Page) Error!?*kernel.Page {
@@ -188,11 +252,14 @@ fn fromStore(layer: *Layer, index: u64) Error!?*kernel.Page {
 /// that the layer has no page there.
 pub fn storePage(layer: *Layer, index: u64) Error!?*kernel.Page {
     while (true) {
-        var entry: u64 = 0;
-        if (kernel.store.look(layer.store, index, &entry)) |page| return page;
-        if (layer.is != .own) kernel.hooks.holdLooked();
-        if (Away.slotOf(entry) == 0) return null;
-        if (try Away.bring(layer, index, entry)) |page| return page;
+        const found = layer.has(index);
+        if (found != .page and layer.is != .own) kernel.hooks.holdLooked();
+        switch (found) {
+            .page => |page| return page,
+            .away => |entry| if (try Away.bring(layer, index, entry)) |page| return page,
+            .to_come => return error.ToCome,
+            .nothing => return null,
+        }
     }
 }
 

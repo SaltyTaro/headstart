@@ -612,6 +612,12 @@ pub fn room(need: u64) c_int {
     }
 }
 
+/// As [`room`], but for one wait at most.
+pub fn roomSoon(need: u64) void {
+    const seen = kernel.away.seen();
+    if (!makeRoom(need)) _ = kernel.away.wait(seen);
+}
+
 export fn virtax_away_work() callconv(.c) u64 {
     while (true) {
         const limit = keeping();
@@ -692,7 +698,11 @@ fn evictOne(patient: bool, want: u64) Evicted {
             break :blk advance() orelse return .none;
         };
         var index = hand;
-        if (@atomicLoad(bool, &layer.filling, .acquire) or @atomicLoad(u32, &layer.merging, .acquire) != 0 or !kernel.store.nextPage(layer.store, &index)) {
+        // Whoever hands a layer in copies into the pages it has already,
+        // so none is put away meanwhile; not into those of one told ahead,
+        // which may be larger than all the room there is.
+        const kept = (@atomicLoad(bool, &layer.filling, .acquire) and layer.told() == null) or @atomicLoad(u32, &layer.merging, .acquire) != 0;
+        if (kept or !kernel.store.nextPage(layer.store, &index)) {
             if (advance() == null) {
                 wrapped += 1;
                 if (wrapped > 2) return .none;

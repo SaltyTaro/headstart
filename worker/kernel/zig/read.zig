@@ -10,7 +10,7 @@ const page_size = kernel.page_size;
 
 const group = 64;
 
-const Error = error{ OutOfMemory, Unreadable };
+const Error = error{ OutOfMemory, Unreadable, ToCome };
 
 fn spare(bounce: *?*kernel.Page) Error!*kernel.Page {
     if (bounce.*) |page| return page;
@@ -30,16 +30,19 @@ fn seen(chain: *const Chain, index: u64, bounce: *?*kernel.Page, away: *?Away_) 
         level -= 1;
         const layer = chain.layers[level];
         if (index >= layer.pages) continue;
-        var entry: u64 = 0;
-        if (kernel.store.look(layer.store, index, &entry)) |page| {
-            kernel.page.get(page);
-            return page;
-        }
-        if (Away.slotOf(entry) != 0) {
+        switch (layer.has(index)) {
+            .page => |page| {
+                kernel.page.get(page);
+                return page;
+            },
             // Read later with the group's other pages put away, by runs.
-            away.* = .{ .store = layer.store, .entry = entry };
-            _ = try spare(bounce);
-            return null;
+            .away => |entry| {
+                away.* = .{ .store = layer.store, .entry = entry };
+                _ = try spare(bounce);
+                return null;
+            },
+            .to_come => return error.ToCome,
+            .nothing => {},
         }
         if (layer.origin != .file or kernel.store.isAbsent(layer.store, index)) continue;
         const into = try spare(bounce);
@@ -105,6 +108,16 @@ fn readAways(scratch: *Scratch, first: u64, looked: u64) Error!void {
     }
 }
 
+fn answer(failure: Error) c_int {
+    return switch (failure) {
+        error.OutOfMemory => -E.NOMEM,
+        error.Unreadable => -E.IO,
+        // A layer under the region is told ahead and does not have it yet:
+        // the caller may ask for it again. What the machine wrote is there.
+        error.ToCome => -E.BUSY,
+    };
+}
+
 /// Copies the pages from `first` on, `count` of them, as the region's
 /// machine sees them, each to its place in `buffer`; the runs that are all
 /// zeros are only named, in `zeros`. Each 64 pages are looked up under their
@@ -140,18 +153,12 @@ pub fn pages(region: *Region, first: u64, count: u64, buffer: u64, zeros: u64, c
         while (index + looked < group_end) : (looked += 1) {
             scratch.aways[looked] = null;
             held[looked] = seen(chain, index + looked, &bounces[looked], &scratch.aways[looked]) catch |failure| {
-                failed = switch (failure) {
-                    error.OutOfMemory => -E.NOMEM,
-                    error.Unreadable => -E.IO,
-                };
+                failed = answer(failure);
                 break;
             };
         }
         if (failed == 0) readAways(scratch, index, looked) catch |failure| {
-            failed = switch (failure) {
-                error.OutOfMemory => -E.NOMEM,
-                error.Unreadable => -E.IO,
-            };
+            failed = answer(failure);
         };
         kernel.lock.releaseBucket(region.table, bucket);
         for (held[0..looked], bounces[0..looked], index..) |found, bounce, at| {

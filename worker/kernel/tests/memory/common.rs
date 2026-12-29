@@ -360,12 +360,14 @@ pub(crate) fn striped(
     each: impl Fn(&Address, u64) + Sync,
 ) {
     let addresses: Vec<Address> = mappings.iter().map(|mapping| mapping.address()).collect();
+    // As many for one memory as for another, and none without: at least
+    // `threads` in all.
+    let per_memory = threads.div_ceil(addresses.len()).max(1);
     std::thread::scope(|scope| {
-        for thread in 0..threads {
+        for thread in 0..per_memory * addresses.len() {
             let memory = &addresses[thread % addresses.len()];
-            let per_memory = threads.div_ceil(addresses.len()).max(1) as u64;
             let stripe = (thread / addresses.len()) as u64;
-            let length = pages.div_ceil(per_memory);
+            let length = pages.div_ceil(per_memory as u64);
             let each = &each;
             scope.spawn(move || {
                 for index in stripe * length..((stripe + 1) * length).min(pages) {

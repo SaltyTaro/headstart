@@ -57,7 +57,7 @@ fn createRegion(argument: *abi.Create) c_int {
             return failed(argument, .no_such_layer);
         };
         if (layer.is == .own) return -E.INVAL;
-        if (!layer.isWhole()) {
+        if (!layer.isReady()) {
             argument.missing = name.*;
             return failed(argument, .layer_incomplete);
         }
@@ -136,12 +136,17 @@ fn bringBackForMerge(argument: *const abi.Merge, merging: *Merging) void {
     if (Region.find(&argument.region.name)) |region| {
         pages = region.pages;
         if (merge.find(region.chain, argument.layers[0..argument.count])) |at| {
-            for (region.chain.layers[at .. at + argument.count]) |layer| {
+            const layers = region.chain.layers[at .. at + argument.count];
+            // Of a layer that is still to come nothing is merged.
+            const whole = for (layers) |layer| {
+                if (!layer.isWhole()) break false;
+            } else true;
+            if (whole) for (layers) |layer| {
                 layer.hold();
                 _ = @atomicRmw(u32, &layer.merging, .Add, 1, .acq_rel);
                 merging.layers[merging.count] = layer;
                 merging.count += 1;
-            }
+            };
         }
     }
     kernel.lock.release();
@@ -166,6 +171,8 @@ fn mergeLayers(argument: *abi.Merge) c_int {
     merge.region(region, at, argument.count, argument.as) catch |failure| return switch (failure) {
         error.OutOfMemory => -E.NOMEM,
         error.Unreadable => -E.IO,
+        // Only whole layers are merged.
+        error.ToCome => -E.BUSY,
     };
     region.describe(&argument.region);
     return done(argument);
@@ -188,6 +195,29 @@ fn writtenPages(argument: *abi.Written) c_int {
     region.beginListing();
     defer region.endListing();
     const answer = written.list(region, argument.from, argument.runs, argument.capacity, &argument.count, &argument.next);
+    if (answer != 0) return answer;
+    return done(argument);
+}
+
+/// Finds the region under the module's lock and pins it, so that it is not
+/// removed, then tells its trail without that lock, as `writtenPages` does;
+/// or, asked for no page of it, has it start afresh: with `unmap`, what the
+/// machine has mapped is unmapped after that, so that it faults on whatever it
+/// touches next, and that is noted.
+fn trailOf(argument: *abi.Trail) c_int {
+    kernel.lock.hold();
+    const region = Region.find(&argument.region) orelse {
+        kernel.lock.release();
+        return failed(argument, .no_such_region);
+    };
+    region.pin();
+    kernel.lock.release();
+    defer region.unpin();
+    if (argument.capacity == 0) {
+        region.trail.restart();
+        if (argument.unmap != 0) region.zapAll();
+    }
+    const answer = region.trail.tell(argument.pages, argument.capacity, &argument.count);
     if (answer != 0) return answer;
     return done(argument);
 }
@@ -331,6 +361,7 @@ export fn virtax_control_ioctl(command: u32, argument: [*]u8) callconv(.c) c_int
     if (command == abi.control.written) return writtenPages(@ptrCast(@alignCast(argument)));
     if (command == abi.control.holds) return holdsLayer(@ptrCast(@alignCast(argument)));
     if (command == abi.control.regions) return listRegions(@ptrCast(@alignCast(argument)));
+    if (command == abi.control.trail) return trailOf(@ptrCast(@alignCast(argument)));
     if (command == abi.control.merge) return @call(.never_inline, mergeBroughtBack, .{argument});
     return @call(.never_inline, locked, .{ command, argument });
 }

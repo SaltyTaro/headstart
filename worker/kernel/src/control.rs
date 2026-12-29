@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
@@ -424,6 +425,75 @@ impl Control {
                 return Ok(Some(all));
             }
         }
+    }
+
+    /// The pages the region's machine touched first since the region was made,
+    /// each once, in that order, by their numbers from the region's start: the
+    /// first 64 MiB, or 256 MiB of a large region, and nothing from a module
+    /// that does not keep it (before ABI 3).
+    pub fn trail(&self, region: &RegionName) -> io::Result<Result<Vec<u32>, NoSuchRegion>> {
+        Ok(self.noted(region)?.map(|(pages, _)| pages))
+    }
+
+    /// As [`Self::trail`], with how many places of it are taken: a page that
+    /// was read first and written later takes two.
+    pub fn noted(
+        &self,
+        region: &RegionName,
+    ) -> io::Result<Result<(Vec<u32>, usize), NoSuchRegion>> {
+        const MOST: usize = 64 << 10;
+        let mut pages = vec![0u32; MOST];
+        self.trail_into(region, &mut pages, false)
+    }
+
+    /// Has the region's trail start afresh, for what touched its memory so far
+    /// says nothing of what its machine needs as it starts again: its boot did,
+    /// or whoever filled it. With `unmap` all of the region is unmapped, so
+    /// that each page the machine touched before is noted as it touches it
+    /// next; its contents stay. That takes the longer the more is mapped, and
+    /// a machine that has yet to run has nothing mapped.
+    pub fn restart_trail(
+        &self,
+        region: &RegionName,
+        unmap: bool,
+    ) -> io::Result<Result<(), NoSuchRegion>> {
+        Ok(self.trail_into(region, &mut [], unmap)?.map(|_| ()))
+    }
+
+    fn trail_into(
+        &self,
+        region: &RegionName,
+        pages: &mut [u32],
+        unmap: bool,
+    ) -> io::Result<Result<(Vec<u32>, usize), NoSuchRegion>> {
+        let mut argument = abi::Trail::zeroed();
+        argument.unmap = u32::from(unmap);
+        argument.region = region.encode();
+        argument.pages = pages.as_mut_ptr().addr() as u64;
+        argument.capacity = pages.len() as u64;
+        // SAFETY: the argument is the struct this ioctl takes and points at pages, which has room for capacity of them; both live through the call.
+        match unsafe { abi::trail(self.0.as_raw_fd(), &mut *argument) } {
+            Err(nix::errno::Errno::ENOTTY) => return Ok(Ok(Default::default())),
+            answer => answer?,
+        };
+        match argument.failure {
+            abi::NONE => {}
+            abi::NO_SUCH_REGION => {
+                return Ok(Err(NoSuchRegion {
+                    region: region.clone(),
+                }));
+            }
+            other => return Err(unknown(other)),
+        }
+        let count = usize::try_from(argument.count).map_err(|_| io::ErrorKind::InvalidData)?;
+        let count = count.min(pages.len());
+        let mut told = HashSet::with_capacity(count);
+        // Nought where a fault took a place it has not written yet.
+        let each_once = pages[..count]
+            .iter()
+            .filter_map(|page| page.checked_sub(1))
+            .filter(|page| told.insert(*page));
+        Ok(Ok((each_once.collect(), count)))
     }
 
     pub fn receive(
