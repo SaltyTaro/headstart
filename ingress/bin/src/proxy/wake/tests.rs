@@ -108,6 +108,40 @@ async fn a_machine_not_running_after_ten_seconds_is_answered_as_not_running() {
     assert_eq!(cluster.asked.lock().unwrap().len(), 2, "asked again later");
 }
 
+/// A machine that sleeps again soon after it was woken is woken again for
+/// whoever comes then, however lately the cluster was asked, and whether the
+/// one it was woken for stayed or left before it ran.
+#[tokio::test(start_paused = true)]
+async fn a_machine_that_sleeps_again_within_the_ten_seconds_is_woken_again() {
+    for stays in [true, false] {
+        let (wakes, cluster) = wakes();
+        let (tell, learned) = watch::channel(view(Phase::Hibernated));
+        let come = || {
+            let (wakes, learned) = (wakes.clone(), learned.clone());
+            tokio::spawn(async move { wakes.reach(&learned, &host(true)).await })
+        };
+        let a_second = || tokio::time::sleep(Duration::from_secs(1));
+        let first = come();
+        a_second().await;
+        if !stays {
+            first.abort();
+        }
+        tell.send_replace(view(Phase::Running));
+        assert_eq!(first.await.is_ok(), stays);
+        a_second().await;
+        tell.send_replace(view(Phase::Hibernated));
+        let second = come();
+        a_second().await;
+        assert_eq!(cluster.asked.lock().unwrap().len(), 2, "asked again");
+        tell.send_replace(view(Phase::Running));
+        assert_eq!(
+            second.await.unwrap().unwrap(),
+            SocketAddr::new(AT, 80),
+            "the second goes on to the machine"
+        );
+    }
+}
+
 /// Only a hibernated machine is woken, and only for a host that wakes: a
 /// stopped or a paused machine, or a host that does not wake, is answered at
 /// once and the cluster is asked nothing.
