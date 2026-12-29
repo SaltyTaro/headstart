@@ -33,7 +33,7 @@ if [ ! -f "$tree/vmlinuz" ]; then
     (
         cd "$tree/debs"
         apt-get download "linux-image-unsigned-$release" "linux-headers-$release"
-        common=$(apt-cache depends "linux-headers-$release" | sed -n 's/^ *Depends: \(linux-.*-headers-.*\)$/\1/p' | head -n 1)
+        common=$(apt-cache depends "linux-headers-$release" | sed -n 's/^ *Depends: \(linux-\(.*-\)\{0,1\}headers-.*\)$/\1/p' | head -n 1)
         test -n "$common" || { echo "the headers of $release name no common headers package" >&2; exit 1; }
         apt-get download "$common"
     ) >&2
