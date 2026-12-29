@@ -1,0 +1,14 @@
+# The passes of the host module's gate (worker/kernel/try/gate): one line for each stock kernel the gate ran the
+# module's suite on, by processor (source= is x86-64's or arm64's, of the one package), all of one package, written by
+# the run that passed and committed with the change it gates: package=<release/package-digest: the sources (x86-64's,
+# and arm64's when the package carries its tree) with the dkms.conf and the scripts the package runs as root>
+#   source=<sha256 of the package's source> kernel=<release> compiler=<the kernel's compiler, spaces as _>
+#   commit=<gate's commit>[+changes] hooks=<ran> shipped=<ran> left-out=<n> hooks-log=<sha256> shipped-log=<sha256>
+# hooks= counts the tests that passed on a build of that source with the module's test hooks; shipped= those that passed
+# on the module the package's own build made from that very source, as DKMS builds it on a host, with the left-out=
+# tests that need the hooks skipped by name. release/build publishes the package only when each source it carries has a
+# line here under its digest. Nothing but review keeps this file honest: a reviewer checks that commit= is the change's
+# own base and asks for the two logs (target/virtax-try/gate-logs/<package>-<kernel>/), whose sha256 must be hooks-log=
+# and shipped-log=.
+package=73b452106dc937b7da0b30db6e4a0fa2237f13feb6c07a04b2a9e81411cab8e3 source=ecf3f48899fe3023852f47e6f4b04d6acada578ac2b6e019ccf978a581b0c490 kernel=6.17.0-42-generic compiler=x86_64-linux-gnu-gcc-13_(Ubuntu_13.3.0-6ubuntu2~24.04.1)_13.3.0 commit=dded7ba7dcf6bcc38c7a934f6f1171ccb4d75e09 hooks=108 shipped=92 left-out=16 hooks-log=56b8a9efc6ce95084a8176ec139ef58e188de0a15bd90bcd469c402a71fa1ddd shipped-log=964504da1a716d9ade06e4ce2eae3400c21c65202c98fb549f3ecf2f2313b027
+package=73b452106dc937b7da0b30db6e4a0fa2237f13feb6c07a04b2a9e81411cab8e3 source=f7013de1244835727a2c6d4d2f1d67640eb4635b3679f4a9e5fe65a4531909c2 kernel=6.17.0-42-generic compiler=aarch64-linux-gnu-gcc-13_(Ubuntu_13.3.0-6ubuntu2~24.04.1)_13.3.0 commit=dded7ba7dcf6bcc38c7a934f6f1171ccb4d75e09 hooks=108 shipped=92 left-out=16 hooks-log=5586f9fa9b5addb2c514779c560bc5aa546263ddb98d7b7a0b2b0b2f743c743e shipped-log=81e4fa845649626c293f2170790954110d558ea9790db35a9c746958d3672957

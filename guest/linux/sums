@@ -1,0 +1,4 @@
+# The sha256 of the guest kernel's image each architecture's guest/linux/build
+# makes in guest/linux/builder, on any builder: it fails on other bytes.
+x86-64 c4d54b1693d1c18f41e6f5979f872b22ec456c5e6227528cc6a88df4f0cc0524
+arm64 43091591fe3fe6ea1e4085cb4705228a1fe83784c5c067b544cf069b510c5bc1

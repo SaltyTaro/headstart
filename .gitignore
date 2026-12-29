@@ -1,0 +1,12 @@
+target/
+node_modules/
+/console/spa/dist
+/sdk/typescript/dist
+/sdk/typescript/proto
+dist/
+.virtax-state/
+__pycache__/
+/sdk/python/.venv
+/sdk/python/.venv-oldest
+/sdk/python/src/virtax/_proto
+/sdk/python/src/virtax/_sync
