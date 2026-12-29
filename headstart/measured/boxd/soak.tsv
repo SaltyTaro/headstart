@@ -1,0 +1,144 @@
+what	first_command_s	came_of_it	wrong_pages	broken_after_s
+Worker killed	0.412	it ran on	0	0.36
+Storage server killed	0.270	it ran on	0	0.36
+Captured, and a second machine started from that: the second one	0.370	it has all of the memory	0	0.36
+The one that was captured	0.370	it ran on	0	0.36
+Storage server gone for 10 s	0.772	it ran on	0	0.16
+Storage server killed	0.296	it ran on	0	0.16
+Hibernated again at once	0.358	it woke with all of its memory	0	0.16
+Bucket turns away 1 request in 20 and breaks off 1 in 50	0.472	it ran on	0	1.24
+Both killed	0.346	it ran on	0	1.24
+Storage server killed	0.403	it ran on	0	1.24
+Storage server killed	0.437	it ran on	0	1.08
+Both killed	0.304	it ran on	0	1.08
+Storage server gone for 10 s	0.344	it ran on	0	1.08
+Storage server killed	0.429	it ran on	0	0.75
+Hibernated again at once	0.382	it woke with all of its memory	0	0.75
+Worker killed	0.323	it ran on	0	0.75
+Captured, and a second machine started from that: the second one	0.455	it has all of the memory	0	2.90
+The one that was captured	0.455	it ran on	0	2.90
+Hibernated again at once	0.392	it woke with all of its memory	0	2.90
+Storage server killed	0.420	it ran on	0	2.90
+Storage server killed	0.434	it ran on	0	0.35
+Bucket turns away 1 request in 20 and breaks off 1 in 50	0.374	it ran on	0	0.35
+Hibernated again at once	0.304	it woke with all of its memory	0	0.35
+Captured, and a second machine started from that: the second one	0.442	it has all of the memory	0	0.53
+The one that was captured	0.442	it ran on	0	0.53
+Both killed	0.366	it ran on	0	0.53
+Hibernated again at once	0.396	it woke with all of its memory	0	0.53
+Storage server killed	0.384	it ran on	0	2.96
+Worker killed	0.319	it ran on	0	2.96
+Bucket turns away 1 request in 20 and breaks off 1 in 50	0.343	it ran on	0	2.96
+Hibernated again at once	0.474	it woke with all of its memory	0	2.36
+Storage server gone for 10 s	0.278	it ran on	0	2.36
+Bucket turns away 1 request in 20 and breaks off 1 in 50	0.518	it ran on	0	2.36
+Captured, and a second machine started from that: the second one	0.630	it has all of the memory	0	1.05
+The one that was captured	0.630	it ran on	0	1.05
+Storage server killed	0.303	it ran on	0	1.05
+Hibernated again at once	0.329	it woke with all of its memory	0	1.05
+Hibernated again at once	0.378	it woke with all of its memory	0	0.35
+Storage server gone for 10 s	0.280	it ran on	0	0.35
+Captured, and a second machine started from that: the second one	0.302	it has all of the memory	0	0.35
+The one that was captured	0.302	it ran on	0	0.35
+Both killed	0.349	it ran on	0	0.35
+Hibernated again at once	0.321	it woke with all of its memory	0	0.35
+Storage server killed	0.300	it ran on	0	0.35
+Storage server killed	0.364	it ran on	0	0.44
+Captured, and a second machine started from that: the second one	0.347	it has all of the memory	0	0.44
+The one that was captured	0.347	it ran on	0	0.44
+Bucket turns away 1 request in 20 and breaks off 1 in 50	0.323	it ran on	0	0.44
+Bucket turns away 1 request in 20 and breaks off 1 in 50	0.321	it ran on	0	0.12
+Storage server killed	0.315	it ran on	0	0.12
+Hibernated again at once	0.338	it woke with all of its memory	0	0.12
+Bucket turns away 1 request in 20 and breaks off 1 in 50	0.409	it ran on	0	0.07
+Both killed	0.276	it ran on	0	0.07
+Storage server killed	0.353	it ran on	0	0.07
+Storage server gone for 10 s	0.438	it ran on	0	1.96
+Worker killed	0.424	it ran on	0	1.96
+Storage server killed	0.342	it ran on	0	1.96
+Worker killed	0.506	it ran on	0	2.71
+Storage server gone for 10 s	0.313	it ran on	0	2.71
+Bucket turns away 1 request in 20 and breaks off 1 in 50	0.321	it ran on	0	2.71
+Hibernated again at once	0.427	it woke with all of its memory	0	1.38
+Storage server killed	0.360	it ran on	0	1.38
+Bucket turns away 1 request in 20 and breaks off 1 in 50	0.349	it ran on	0	1.38
+Hibernated again at once	0.423	it woke with all of its memory	0	0.98
+Storage server killed	0.344	it ran on	0	0.98
+Storage server gone for 10 s	0.296	it ran on	0	0.98
+Hibernated again at once	0.444	it woke with all of its memory	0	2.39
+Storage server gone for 10 s	0.348	it ran on	0	2.39
+Storage server killed	0.330	it ran on	0	2.39
+Storage server killed	0.365	it ran on	0	0.07
+Bucket turns away 1 request in 20 and breaks off 1 in 50	0.342	it ran on	0	0.07
+Both killed	0.330	it ran on	0	0.07
+Bucket turns away 1 request in 20 and breaks off 1 in 50	0.364	it ran on	0	0.70
+Storage server killed	0.300	it ran on	0	0.70
+Storage server gone for 10 s	0.300	it ran on	0	0.70
+Bucket turns away 1 request in 20 and breaks off 1 in 50	0.507	it ran on	0	1.00
+Captured, and a second machine started from that: the second one	0.270	it has all of the memory	0	1.00
+The one that was captured	0.270	it ran on	0	1.00
+Storage server killed	0.301	it ran on	0	1.00
+Hibernated again at once	0.340	it woke with all of its memory	0	0.35
+Storage server gone for 10 s	0.322	it ran on	0	0.35
+Bucket turns away 1 request in 20 and breaks off 1 in 50	0.323	it ran on	0	0.35
+Captured, and a second machine started from that: the second one	0.338	it has all of the memory	0	0.37
+The one that was captured	0.338	it ran on	0	0.37
+Storage server gone for 10 s	0.273	it ran on	0	0.37
+Storage server killed	0.343	it ran on	0	0.37
+Bucket turns away 1 request in 20 and breaks off 1 in 50	0.274	it ran on	0	0.40
+Both killed	0.275	it ran on	0	0.40
+Worker killed	0.304	it ran on	0	0.40
+Hibernated again at once	0.448	it woke with all of its memory	0	0.47
+Storage server killed	0.276	it ran on	0	0.47
+Both killed	0.388	it ran on	0	0.47
+Bucket turns away 1 request in 20 and breaks off 1 in 50	0.437	it ran on	0	2.05
+Hibernated again at once	0.282	it woke with all of its memory	0	2.05
+Both killed	0.266	it ran on	0	2.05
+Hibernated again at once	0.439	it woke with all of its memory	0	0.57
+Both killed	0.345	it ran on	0	0.57
+Worker killed	0.341	it ran on	0	0.57
+Hibernated again at once	0.391	it woke with all of its memory	0	0.77
+Captured, and a second machine started from that: the second one	0.303	it has all of the memory	0	0.77
+The one that was captured	0.303	it ran on	0	0.77
+Worker killed	0.292	it ran on	0	0.77
+Captured, and a second machine started from that: the second one	0.347	it has all of the memory	0	0.49
+The one that was captured	0.347	it ran on	0	0.49
+Storage server killed	0.385	it ran on	0	0.49
+Worker killed	0.334	it ran on	0	0.49
+Storage server killed	0.359	it ran on	0	0.36
+Bucket turns away 1 request in 20 and breaks off 1 in 50	0.292	it ran on	0	0.36
+Both killed	0.337	it ran on	0	0.36
+Storage server gone for 10 s	0.363	it ran on	0	0.98
+Both killed	0.329	it ran on	0	0.98
+Worker killed	0.315	it ran on	0	0.98
+Captured, and a second machine started from that: the second one	0.460	it has all of the memory	0	0.53
+The one that was captured	0.460	it ran on	0	0.53
+Storage server killed	0.305	it ran on	0	0.53
+Storage server gone for 10 s	0.324	it ran on	0	0.53
+Captured, and a second machine started from that: the second one	0.421	it has all of the memory	0	0.09
+The one that was captured	0.421	it ran on	0	0.09
+Both killed	0.296	it ran on	0	0.09
+Storage server gone for 10 s	0.338	it ran on	0	0.09
+Bucket turns away 1 request in 20 and breaks off 1 in 50	0.508	it ran on	0	0.34
+Both killed	0.378	it ran on	0	0.34
+Storage server gone for 10 s	0.404	it ran on	0	0.34
+Bucket turns away 1 request in 20 and breaks off 1 in 50	0.470	it ran on	0	2.58
+Captured, and a second machine started from that: the second one	0.353	it has all of the memory	0	2.58
+The one that was captured	0.353	it ran on	0	2.58
+Both killed	0.331	it ran on	0	2.58
+Bucket turns away 1 request in 20 and breaks off 1 in 50	0.484	it ran on	0	1.00
+Storage server gone for 10 s	0.296	it ran on	0	1.00
+Captured, and a second machine started from that: the second one	0.421	it has all of the memory	0	1.00
+The one that was captured	0.421	it ran on	0	1.00
+Bucket turns away 1 request in 20 and breaks off 1 in 50	0.467	it ran on	0	0.17
+Both killed	0.455	it ran on	0	0.17
+Storage server gone for 10 s	0.337	it ran on	0	0.17
+Storage server gone for 10 s	0.418	it ran on	0	0.66
+Storage server killed	0.464	it ran on	0	0.66
+Both killed	0.331	it ran on	0	0.66
+Storage server killed	0.344	it ran on	0	0.31
+Storage server gone for 10 s	0.301	it ran on	0	0.31
+Both killed	0.344	it ran on	0	0.31
+Hibernated again at once	0.415	it woke with all of its memory	0	0.93
+Worker killed	0.464	it ran on	0	0.93
+Both killed	0.309	it ran on	0	0.93

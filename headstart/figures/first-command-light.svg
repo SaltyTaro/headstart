@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="380" viewBox="0 0 760 380" role="img" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">
+<title>Seconds from the wake to the first command: virtax 0.1.22 grows with the machine's memory, Headstart does not</title>
+<text x="0.0" y="18.0" fill="#191919" font-size="16" text-anchor="start" font-weight="600">Seconds from the wake to the first command</text>
+<text x="0.0" y="40.0" fill="#666666" font-size="13" text-anchor="start" font-weight="400">The machine's memory is in an S3-like bucket behind a 10 Gbit/s network. Medians of at least 5 wakes each.</text>
+<line x1="44.0" y1="334.0" x2="582.0" y2="334.0" stroke="#c2c2c2" stroke-width="1"/>
+<text x="34.0" y="338.0" fill="#666666" font-size="13" text-anchor="end" font-weight="400">0</text>
+<line x1="44.0" y1="270.0" x2="582.0" y2="270.0" stroke="#e7e7e7" stroke-width="1"/>
+<text x="34.0" y="274.0" fill="#666666" font-size="13" text-anchor="end" font-weight="400">4</text>
+<line x1="44.0" y1="206.0" x2="582.0" y2="206.0" stroke="#e7e7e7" stroke-width="1"/>
+<text x="34.0" y="210.0" fill="#666666" font-size="13" text-anchor="end" font-weight="400">8</text>
+<line x1="44.0" y1="142.0" x2="582.0" y2="142.0" stroke="#e7e7e7" stroke-width="1"/>
+<text x="34.0" y="146.0" fill="#666666" font-size="13" text-anchor="end" font-weight="400">12</text>
+<line x1="44.0" y1="78.0" x2="582.0" y2="78.0" stroke="#e7e7e7" stroke-width="1"/>
+<text x="34.0" y="82.0" fill="#666666" font-size="13" text-anchor="end" font-weight="400">16</text>
+<text x="44.0" y="354.0" fill="#666666" font-size="13" text-anchor="middle" font-weight="400">0</text>
+<text x="133.7" y="354.0" fill="#666666" font-size="13" text-anchor="middle" font-weight="400">2</text>
+<text x="223.3" y="354.0" fill="#666666" font-size="13" text-anchor="middle" font-weight="400">4</text>
+<text x="313.0" y="354.0" fill="#666666" font-size="13" text-anchor="middle" font-weight="400">6</text>
+<text x="402.7" y="354.0" fill="#666666" font-size="13" text-anchor="middle" font-weight="400">8</text>
+<text x="492.3" y="354.0" fill="#666666" font-size="13" text-anchor="middle" font-weight="400">10</text>
+<text x="582.0" y="354.0" fill="#666666" font-size="13" text-anchor="middle" font-weight="400">12</text>
+<text x="313.0" y="374.0" fill="#666666" font-size="13" text-anchor="middle" font-weight="400">GiB of memory to bring</text>
+<polyline points="71.8,315.1 111.2,295.9 178.5,261.1 313.0,207.0 582.0,124.1" fill="none" stroke="#8b8b8b" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="71.8" cy="315.1" r="4.5" fill="#8b8b8b" stroke="#ffffff" stroke-width="2"/>
+<circle cx="111.2" cy="295.9" r="4.5" fill="#8b8b8b" stroke="#ffffff" stroke-width="2"/>
+<circle cx="178.5" cy="261.1" r="4.5" fill="#8b8b8b" stroke="#ffffff" stroke-width="2"/>
+<circle cx="313.0" cy="207.0" r="4.5" fill="#8b8b8b" stroke="#ffffff" stroke-width="2"/>
+<circle cx="582.0" cy="124.1" r="4.5" fill="#8b8b8b" stroke="#ffffff" stroke-width="2"/>
+<text x="596.0" y="121.1" fill="#191919" font-size="16" text-anchor="start" font-weight="600">13.12 s</text>
+<text x="596.0" y="138.1" fill="#666666" font-size="13" text-anchor="start" font-weight="400">virtax 0.1.22</text>
+<polyline points="71.8,329.3 111.2,329.1 178.5,327.9 313.0,327.2 582.0,328.2" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="71.8" cy="329.3" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="111.2" cy="329.1" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="178.5" cy="327.9" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="313.0" cy="327.2" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="582.0" cy="328.2" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="596.0" y="325.2" fill="#191919" font-size="16" text-anchor="start" font-weight="600">0.36 s</text>
+<text x="596.0" y="342.2" fill="#666666" font-size="13" text-anchor="start" font-weight="400">Headstart</text>
+</svg>
