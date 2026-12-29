@@ -39,7 +39,7 @@ tonic-prost-build.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
 # The worker's build has tonic's TLS on (through its telemetry's exporter):
 # the bucket's own tests are built so too, so that the zonal client is tested
 # as it ships (tests/zonal_tls.rs).

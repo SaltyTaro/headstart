@@ -159,7 +159,23 @@ impl Proxy {
         faults: Faults,
         seed: u64,
     ) -> io::Result<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        Self::start_at(([127, 0, 0, 1], 0).into(), upstream, front, faults, seed).await
+    }
+
+    /// As [`Proxy::start_to`], listening at `at`, where other hosts may reach
+    /// it.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot listen there.
+    pub async fn start_at(
+        at: SocketAddr,
+        upstream: Upstream,
+        front: Front,
+        faults: Faults,
+        seed: u64,
+    ) -> io::Result<Self> {
+        let listener = TcpListener::bind(at).await?;
         let at = listener.local_addr()?;
         let shared = Arc::new(Shared {
             upstream,

@@ -67,6 +67,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
+use crate::fetch::{again_later, is_behind_others};
 #[cfg(test)]
 use crate::memory::MemoryObjects;
 use crate::objects::{Condition, ETag, Failure, Objects, Read, ReadAnswer, Shape, Tried};
@@ -1729,6 +1730,7 @@ impl Inner {
         let key = inner.key(id);
         let by = Instant::now() + inner.settings.request;
         let again = Arc::clone(inner);
+        let behind = is_behind_others();
         let len = into.len();
         let asked = key.clone();
         // The piece's bytes are after the object's header.
@@ -1744,8 +1746,7 @@ impl Inner {
                     done(Ok(into));
                 }
                 Ok((_, Read::Absent)) if known && first.elapsed() < again.settings.patience => {
-                    std::thread::spawn(move || {
-                        std::thread::sleep(AGAIN_AFTER);
+                    again_later(AGAIN_AFTER, behind, move || {
                         Inner::fetch(&again, id, from, vec![0; len], known, first, done);
                     });
                 }
@@ -1759,8 +1760,7 @@ impl Inner {
                 Err(Failure::Late | Failure::Throttled | Failure::Gone(_) | Failure::Unsent(_))
                     if first.elapsed() < again.settings.patience =>
                 {
-                    std::thread::spawn(move || {
-                        std::thread::sleep(AGAIN_AFTER);
+                    again_later(AGAIN_AFTER, behind, move || {
                         Inner::fetch(&again, id, from, vec![0; len], known, first, done);
                     });
                 }

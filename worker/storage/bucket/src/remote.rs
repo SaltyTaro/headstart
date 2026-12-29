@@ -140,12 +140,19 @@ impl Objects for Remote {
 
     fn read(&self, key: &str, from: u64, mut into: Vec<u8>, by: Instant, done: ReadAnswer) {
         let (fetcher, key) = (self.fetcher.clone(), key_of(key));
+        let stands = match crate::fetch::is_behind_others() {
+            true => crate::fetch::Stands::Behind,
+            false => crate::fetch::Stands::Ahead,
+        };
         self.handle.spawn(async move {
             let read = match key {
                 Err(failure) => Err(failure),
                 Ok(key) => {
                     let by = tokio::time::Instant::from_std(by);
-                    match fetcher.fetch_whole(&key, from, &mut into, by).await {
+                    match fetcher
+                        .fetch_whole_as(&key, from, &mut into, None, by, stands)
+                        .await
+                    {
                         Ok(count) => Ok(Read::Bytes(count)),
                         Err(Failed::Refused(Error::NotFound)) => Ok(Read::Absent),
                         Err(failed) => Err(failed.into()),

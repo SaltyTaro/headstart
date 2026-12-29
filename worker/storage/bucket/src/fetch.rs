@@ -69,6 +69,54 @@ pub struct FetchSettings {
     pub lands_within: Duration,
 }
 
+thread_local! {
+    static BEHIND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `work` with every read it asks a bucket for taken as one nobody waits
+/// on: the others go ahead of it where the limit in flight is reached.
+pub fn behind_others<T>(work: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BEHIND.with(|behind| behind.set(self.0));
+        }
+    }
+    let _restore = Restore(BEHIND.with(|behind| behind.replace(true)));
+    work()
+}
+
+/// Where a read stands in the line for the limit in flight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stands {
+    /// In the line, as every other request does.
+    InIt,
+    /// It is waited on.
+    Ahead,
+    /// Nobody waits on it.
+    Behind,
+}
+
+/// Whether a read asked for on this thread now is one nobody waits on.
+pub(crate) fn is_behind_others() -> bool {
+    BEHIND.with(std::cell::Cell::get)
+}
+
+/// Runs `work` on a thread of its own `after` a while, its reads taken as ones
+/// nobody waits on where those before it were (`behind`).
+pub(crate) fn again_later(after: Duration, behind: bool, work: impl FnOnce() + Send + 'static) {
+    std::thread::spawn(move || {
+        std::thread::sleep(after);
+        match behind {
+            true => behind_others(work),
+            false => work(),
+        }
+    });
+}
+
+/// How many reads that are waited on may be in flight past the limit.
+const PAST_LIMIT: usize = 32;
+
 /// A read under this many bytes is not held to `bytes_in_flight`: a header,
 /// a guest's small read.
 pub const SMALL_READ: u64 = 64 << 10;
@@ -209,6 +257,7 @@ struct Read<'a, 'b> {
     pieces: Vec<Piece<'b>>,
     /// Only of this writing, where one is given.
     tag: Option<&'a ETag>,
+    stands: Stands,
 }
 
 impl Read<'_, '_> {
@@ -305,6 +354,21 @@ impl Fetcher {
         tag: Option<&ETag>,
         by: Instant,
     ) -> Result<usize, Failed> {
+        self.fetch_whole_as(key, from, into, tag, by, Stands::InIt)
+            .await
+    }
+
+    /// As [`Fetcher::fetch_whole_if`], for a read that `stands` so in the
+    /// line for the limit in flight.
+    pub(crate) async fn fetch_whole_as(
+        &self,
+        key: &Key,
+        from: u64,
+        into: &mut [u8],
+        tag: Option<&ETag>,
+        by: Instant,
+        stands: Stands,
+    ) -> Result<usize, Failed> {
         if into.is_empty() {
             return Ok(0);
         }
@@ -312,6 +376,7 @@ impl Fetcher {
             key,
             pieces: vec![Piece { at: from, into }],
             tag,
+            stands,
         };
         let reached = self.inner.read(&mut read, by).await?;
         Ok(usize::try_from(reached.saturating_sub(from))
@@ -611,6 +676,7 @@ fn plan<'a, 'b>(wants: &'b mut [Want<'a>], settings: &FetchSettings) -> Vec<Read
                 key,
                 pieces: vec![piece],
                 tag: None,
+                stands: Stands::InIt,
             }),
         }
     }
@@ -636,23 +702,34 @@ impl Inner {
     /// Waits for room for a read of `span` bytes under `bytes_in_flight`; a
     /// small read takes none. A read larger than the bound takes all of it.
     async fn bytes_for(&self, span: u64) -> Option<BytesHeld<'_>> {
-        if span < SMALL_READ {
-            return None;
-        }
+        let units = self.units_of(span)?;
+        let permit = Arc::clone(&self.bytes).acquire_many_owned(units).await;
+        Some(self.bytes_held(units, permit.ok()?))
+    }
+
+    /// As [`Inner::bytes_for`] if there is room now; else none, and no wait.
+    fn bytes_now(&self, span: u64) -> Option<BytesHeld<'_>> {
+        let units = self.units_of(span)?;
+        let permit = Arc::clone(&self.bytes).try_acquire_many_owned(units);
+        Some(self.bytes_held(units, permit.ok()?))
+    }
+
+    /// How many KiB a read of `span` bytes takes; none, if it is small.
+    fn units_of(&self, span: u64) -> Option<u32> {
         let total = self.settings.bytes_in_flight.div_ceil(1024).max(1);
         let units = span.div_ceil(1024).min(total);
-        let permit = Arc::clone(&self.bytes)
-            .acquire_many_owned(u32::try_from(units).unwrap_or(u32::MAX))
-            .await
-            .ok()?;
-        let bytes = units * 1024;
+        (span >= SMALL_READ).then(|| u32::try_from(units).unwrap_or(u32::MAX))
+    }
+
+    fn bytes_held(&self, units: u32, permit: OwnedSemaphorePermit) -> BytesHeld<'_> {
+        let bytes = u64::from(units) * 1024;
         let now = self.counts.bytes_now.fetch_add(bytes, Ordering::AcqRel) + bytes;
         self.counts.bytes_most.fetch_max(now, Ordering::AcqRel);
-        Some(BytesHeld {
+        BytesHeld {
             _permit: permit,
             bytes,
             counts: &self.counts,
-        })
+        }
     }
 
     /// A try of a write or a delete of `key` was cut: it may land until
@@ -669,8 +746,17 @@ impl Inner {
         let mut last = None;
         loop {
             let attempt = timeout_at(by, async {
-                let _bytes = self.bytes_for(read.span()).await;
-                let permit = self.limit.acquire().await;
+                // One that is waited on goes past the bytes in flight, too,
+                // where there is no room for more.
+                let _bytes = match read.stands {
+                    Stands::Ahead => self.bytes_now(read.span()),
+                    Stands::InIt | Stands::Behind => self.bytes_for(read.span()).await,
+                };
+                let permit = match read.stands {
+                    Stands::Ahead => self.limit.acquire_ahead().await,
+                    Stands::InIt => self.limit.acquire().await,
+                    Stands::Behind => self.limit.acquire_behind().await,
+                };
                 self.attempt(read, permit).await
             })
             .await;
@@ -1028,6 +1114,11 @@ impl Learned {
 /// until a pause has passed, the longer the more SlowDowns come in a row.
 struct Limit {
     semaphore: Arc<Semaphore>,
+    /// Past the limit, for reads that are waited on.
+    past: Arc<Semaphore>,
+    /// Whose turn it is to stand in the line for the limit, of the reads
+    /// nobody waits on.
+    behind: Semaphore,
     mode: InFlight,
     first_pause: Duration,
     most_pause: Duration,
@@ -1049,12 +1140,16 @@ const CUT_AGAIN: Duration = Duration::from_millis(100);
 
 struct Permit {
     permit: Option<OwnedSemaphorePermit>,
-    limit: Arc<Limit>,
+    /// The limit it counts against; none for one past it.
+    limit: Option<Arc<Limit>>,
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        let mut state = locked(&self.limit.state);
+        let Some(limit) = &self.limit else {
+            return;
+        };
+        let mut state = locked(&limit.state);
         if let Some(permit) = self.permit.take() {
             match state.owed {
                 0 => drop(permit),
@@ -1075,6 +1170,8 @@ impl Limit {
         };
         Self {
             semaphore: Arc::new(Semaphore::new(first)),
+            past: Arc::new(Semaphore::new(PAST_LIMIT)),
+            behind: Semaphore::new(1),
             mode,
             first_pause,
             most_pause,
@@ -1098,7 +1195,46 @@ impl Limit {
             self.quiet().await;
             let permit = Permit {
                 permit: Arc::clone(&self.semaphore).acquire_owned().await.ok(),
-                limit: Arc::clone(self),
+                limit: Some(Arc::clone(self)),
+            };
+            if self.quiet_until().is_none() {
+                return permit;
+            }
+        }
+    }
+
+    /// As [`Limit::acquire`], for a read nobody waits on: one of those at a
+    /// time stands in the line. What is waited on and comes to it meanwhile is
+    /// behind that one, not behind them all.
+    async fn acquire_behind(self: &Arc<Self>) -> Permit {
+        let _turn = self.behind.acquire().await;
+        self.acquire().await
+    }
+
+    /// As [`Limit::acquire`], for a read that is waited on: where the limit is
+    /// reached it goes past it, with at most [`PAST_LIMIT`] others, so that it
+    /// does not wait for a line of reads nobody waits on. Not once the store
+    /// has asked for fewer than were asked of it at first.
+    async fn acquire_ahead(self: &Arc<Self>) -> Permit {
+        let first = match self.mode {
+            InFlight::Fixed(fixed) => fixed.get(),
+            InFlight::Adaptive { first, .. } => first.get(),
+        };
+        loop {
+            if self.limit() < first {
+                return self.acquire().await;
+            }
+            self.quiet().await;
+            let permit = tokio::select! {
+                biased;
+                permit = Arc::clone(&self.semaphore).acquire_owned() => Permit {
+                    permit: permit.ok(),
+                    limit: Some(Arc::clone(self)),
+                },
+                permit = Arc::clone(&self.past).acquire_owned() => Permit {
+                    permit: permit.ok(),
+                    limit: None,
+                },
             };
             if self.quiet_until().is_none() {
                 return permit;
@@ -1113,7 +1249,7 @@ impl Limit {
         }
         Some(Permit {
             permit: Some(Arc::clone(&self.semaphore).try_acquire_owned().ok()?),
-            limit: Arc::clone(self),
+            limit: Some(Arc::clone(self)),
         })
     }
 
