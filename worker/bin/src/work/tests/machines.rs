@@ -106,7 +106,7 @@ async fn a_hibernation_carried_on_keeps_the_state_taken_again_from_the_vmm_never
     want(&bench.local, phase_of("m-again", Phase::Hibernated)).await;
     assert_eq!(
         bench.kept.lock().unwrap().get(&point.0),
-        Some(&vec![7, 7, 7]),
+        Some(&given_state()),
         "the state kept is the one the vmm gave again"
     );
     bench.end().await;
@@ -383,7 +383,7 @@ async fn a_points_state_is_ordered_kept_only_once_the_cluster_has_agreed_on_the_
         "no Keep reached the storage server before the cluster agreed on its point"
     );
     let point = hibernation_of(&local, "m-agreed");
-    assert_eq!(kept.lock().unwrap().get(&point.0), Some(&vec![7, 7, 7]));
+    assert_eq!(kept.lock().unwrap().get(&point.0), Some(&given_state()));
     stop.cancel();
     working.await.unwrap().unwrap();
 }
@@ -512,7 +512,7 @@ async fn a_keep_the_storage_server_does_not_answer_is_ordered_again_after_a_sile
     let point = hibernation_of(&bench.local, "m-silent");
     assert_eq!(
         bench.kept.lock().unwrap().get(&point.0),
-        Some(&vec![7, 7, 7])
+        Some(&given_state())
     );
     bench.end().await;
 }
@@ -644,7 +644,7 @@ async fn a_called_off_hibernation_reports_the_machine_running_so_its_point_goes_
     let point = hibernation_of(&bench.local, "m-again-off");
     assert_eq!(
         bench.kept.lock().unwrap().get(&point.0),
-        Some(&vec![7, 7, 7])
+        Some(&given_state())
     );
     bench.end().await;
 }
@@ -710,7 +710,7 @@ async fn a_hibernation_whose_first_wait_fails_after_its_state_was_kept_completes
     want(&bench.local, phase_of("m-kept-first", Phase::Hibernated)).await;
     assert_eq!(
         bench.kept.lock().unwrap().get(&point.0),
-        Some(&vec![7, 7, 7])
+        Some(&given_state())
     );
     bench.end().await;
 }

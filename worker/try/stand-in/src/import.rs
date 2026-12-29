@@ -236,6 +236,7 @@ impl engine::Cluster for RecordCluster {
             | engine::Told::Disk(_)
             | engine::Told::Waiting { .. }
             | engine::Told::Saving { .. }
+            | engine::Told::Coming(_)
             | engine::Told::GivenBack { .. }
             | engine::Told::Deleted(_)
             | engine::Told::Deleting(_)

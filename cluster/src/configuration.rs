@@ -707,6 +707,13 @@ pub struct Own {
     /// Read at start.
     #[serde(default)]
     pub move_way: MoveWay,
+    /// When a machine that wakes, or is made from a point, runs on this
+    /// worker: "ahead", as soon as it is known which pages its memory has,
+    /// the pages coming from the pool while it runs, those it waits for
+    /// first; or "whole", once all of them are here; "ahead" unless given.
+    /// Read at start.
+    #[serde(default)]
+    pub start_way: StartWay,
     /// How a move's calls reach the worker the machine moves to: "each", a
     /// connection of its own for each call of a round and of the last, or
     /// "shared", every call on one connection; "each" unless given. Read at
@@ -739,6 +746,16 @@ pub enum MoveWay {
     #[default]
     Straight,
     Pool,
+}
+
+/// When a machine that starts from a point runs on a worker its memory is
+/// not all on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StartWay {
+    #[default]
+    Ahead,
+    Whole,
 }
 
 /// How a moving machine's memory is read.
@@ -1356,6 +1373,21 @@ mod tests {
         assert_eq!(straight.own.move_way, MoveWay::Straight);
         assert!(
             toml::from_str::<Configuration>(&format!("{BASE}move_way = \"rounds\"\n")).is_err(),
+            "a way the worker does not know is refused"
+        );
+    }
+
+    #[test]
+    fn a_worker_starts_machines_ahead_of_their_memory_unless_told_to_wait_for_the_whole_of_it() {
+        const BASE: &str = "[common]\ncontrols = [{ name = \"ctl-0\", at = \"10.0.0.1\" }]\n\n[own]\nname = \"worker-0\"\nat = \"10.0.0.2\"\n";
+        let read = |said: &str| toml::from_str::<Configuration>(&format!("{BASE}{said}"));
+        assert_eq!(read("").unwrap().own.start_way, StartWay::Ahead);
+        let ahead = read("start_way = \"ahead\"\n").unwrap();
+        assert_eq!(ahead.own.start_way, StartWay::Ahead);
+        let whole = read("start_way = \"whole\"\n").unwrap();
+        assert_eq!(whole.own.start_way, StartWay::Whole);
+        assert!(
+            read("start_way = \"soon\"\n").is_err(),
             "a way the worker does not know is refused"
         );
     }

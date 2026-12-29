@@ -8,8 +8,8 @@ use virtax_machine::VolumeName;
 
 use crate::blocks::Blocks;
 use crate::engine::{
-    AnyLayer, DropFor, Engine, EngineError, LayerName, LocalLayer, PointId, PoolName, Refused,
-    SeenFile, Tail, Told,
+    AnyLayer, DropFor, Engine, EngineError, Gathered, LayerName, LocalLayer, PageSink, Pages,
+    PointId, PoolName, Refused, SeenFile, Tail, Told,
 };
 use crate::link::Link;
 use crate::memory::Module;
@@ -63,8 +63,18 @@ enum Job {
         volume: VolumeName,
         layers: Vec<LayerName>,
     },
-    Save(MemoryLayerName),
-    Bring(MemoryLayerName),
+    Save {
+        layer: MemoryLayerName,
+        touched: wire::Touched,
+        under: Vec<MemoryLayerName>,
+        small: usize,
+    },
+    Bring {
+        layer: MemoryLayerName,
+        ahead: bool,
+        /// How many of the machine's layers lie over it.
+        over: usize,
+    },
     Keep {
         point: PointId,
         state: Vec<u8>,
@@ -138,7 +148,7 @@ impl Job {
             | Self::TakeOver { volume, .. }
             | Self::Unfollow(volume)
             | Self::KeepLog { volume, .. } => Subject::Volume(volume.clone()),
-            Self::Save(layer) | Self::Bring(layer) => Subject::Memory(layer.clone()),
+            Self::Save { layer, .. } | Self::Bring { layer, .. } => Subject::Memory(layer.clone()),
             Self::Keep { point, .. } | Self::Fetch { point, .. } => Subject::Point(point.clone()),
             Self::Forget(_) | Self::Local | Self::KnownStore { .. } => Subject::Local,
         }
@@ -172,12 +182,18 @@ impl Job {
                             .collect(),
                     })
                 }
-                Self::Save(layer) => crate::ordered::Order::Save(crate::OrderSave {
+                // Named by its layer alone: what goes ahead in it is no part
+                // of which save it is.
+                Self::Save { layer, .. } => crate::ordered::Order::Save(crate::OrderSave {
                     layer: layer.as_str().to_owned(),
+                    ..Default::default()
                 }),
-                Self::Bring(layer) => crate::ordered::Order::Bring(crate::OrderBring {
-                    layers: vec![layer.as_str().to_owned()],
-                }),
+                Self::Bring { layer, ahead, .. } => {
+                    crate::ordered::Order::Bring(crate::OrderBring {
+                        layers: vec![layer.as_str().to_owned()],
+                        ahead: *ahead,
+                    })
+                }
                 Self::Keep { point, state, seen } => {
                     crate::ordered::Order::Keep(crate::OrderKeep {
                         point: point.as_str().to_owned(),
@@ -282,8 +298,8 @@ impl Job {
             Self::Warm { .. } => Some("warm"),
             Self::Freeze { .. } => Some("freeze"),
             Self::Unchain { .. } => Some("unchain"),
-            Self::Save(_) => Some("save"),
-            Self::Bring(_) => Some("bring"),
+            Self::Save { .. } => Some("save"),
+            Self::Bring { .. } => Some("bring"),
             Self::Keep { .. } => Some("keep"),
             Self::Fetch { .. } => Some("fetch"),
             Self::Drop { .. } => Some("drop"),
@@ -398,8 +414,28 @@ impl Orders {
                 if_written,
             }],
             Order::Unchain { volume, layers } => vec![Job::Unchain { volume, layers }],
-            Order::Save(layer) => vec![Job::Save(layer)],
-            Order::Bring(layers) => layers.into_iter().map(Job::Bring).collect(),
+            Order::Save {
+                layer,
+                touched,
+                under,
+                small,
+            } => vec![Job::Save {
+                layer,
+                touched,
+                under,
+                small,
+            }],
+            Order::Bring { layers, ahead } => {
+                let last = layers.len().saturating_sub(1);
+                let layers = layers.into_iter().enumerate();
+                layers
+                    .map(|(nth, layer)| Job::Bring {
+                        layer,
+                        ahead,
+                        over: last - nth,
+                    })
+                    .collect()
+            }
             Order::Keep { point, state, seen } => {
                 self.engine.keep_ordered(&point);
                 vec![Job::Keep { point, state, seen }]
@@ -749,9 +785,28 @@ impl Orders {
                     tracing::info!(%volume, %live, "a log a worker asked to keep for a move is not kept: the volume is not open here, or its live layer is another (said once a volume and layer)");
                 }
             }
-            Job::Save(layer) => {
+            Job::Save {
+                layer,
+                touched,
+                under,
+                small,
+            } => {
                 let source = self.module.outgoing(layer).map_err(Failed::Module)?;
-                self.engine.save_memory(layer, source.as_ref())?;
+                let mut beneath = Vec::new();
+                for next in under.iter().filter(|_| !touched.0.is_empty()) {
+                    match self.module.beneath(next) {
+                        Ok(next) => beneath.push(next),
+                        // Forgotten since: what is in the layers past it may
+                        // not be what the machine saw.
+                        Err(error) => {
+                            tracing::info!(%layer, under = %next, %error, "a layer under the one that is saved cannot be read: no more is gathered from there");
+                            break;
+                        }
+                    }
+                }
+                let block = self.engine.gathered_block();
+                let gathered = Gathered::new(source.as_ref(), beneath, *small, &touched.0, block);
+                self.engine.save_memory(layer, &gathered)?;
                 tracing::info!(%layer, "saved");
             }
             Job::Local => {
@@ -788,12 +843,12 @@ impl Orders {
                         .refused(Job::Forget(kept).ordered(), in_use(&refused));
                 }
             }
-            Job::Bring(layer) => {
+            Job::Bring { layer, ahead, over } => {
                 let sink = match self.module.incoming(layer) {
                     Ok(sink) => sink,
                     Err(refused)
                         if refused.raw_os_error() == Some(libc::EPERM)
-                            && self.module.outgoing(layer).is_ok() =>
+                            && self.module.is_whole(layer) =>
                     {
                         tracing::info!(%layer, "the layer of memory is here and whole already; it is not brought again");
                         self.link.tell(Told::Here(layer.clone()));
@@ -801,12 +856,77 @@ impl Orders {
                     }
                     Err(refused) => return Err(Failed::Module(refused)),
                 };
-                self.engine.bring_memory(layer, sink.as_ref())?;
+                let brought = self.engine.bring_memory(
+                    layer,
+                    &Bringing {
+                        sink: sink.as_ref(),
+                        layer,
+                        ahead: *ahead,
+                        over: *over,
+                        link: &self.link,
+                    },
+                );
+                drop(sink);
+                if let Err(error) = brought {
+                    self.link.not_coming(layer);
+                    // Forgotten by the worker, which waits for nothing of it
+                    // any more, and may have ordered it brought anew since:
+                    // that bring, which comes after this one, answers.
+                    if matches!(error, EngineError::Forgotten(_)) {
+                        tracing::info!(%layer, "forgotten while it was brought");
+                        return Ok(());
+                    }
+                    return Err(error.into());
+                }
                 tracing::info!(%layer, "brought");
                 self.link.tell(Told::Here(layer.clone()));
             }
         }
         Ok(())
+    }
+}
+
+/// Where a layer ordered brought goes: into the host module, and word of it
+/// to the worker once a machine may start over it, if the order asks for that.
+struct Bringing<'a> {
+    sink: &'a dyn PageSink,
+    layer: &'a MemoryLayerName,
+    ahead: bool,
+    over: usize,
+    link: &'a Link,
+}
+
+impl PageSink for Bringing<'_> {
+    fn write(&self, from: u64, data: &[u8]) -> std::io::Result<()> {
+        self.sink.write(from, data)
+    }
+
+    fn finish(&self) -> std::io::Result<()> {
+        self.sink.finish()
+    }
+
+    fn expect(&self, pages: &[Pages]) -> std::io::Result<bool> {
+        let ahead = self.ahead && self.sink.expect(pages)?;
+        if ahead {
+            self.link.tell(Told::Coming(self.layer.clone()));
+        }
+        Ok(ahead)
+    }
+
+    fn ahead(&self) -> bool {
+        self.ahead
+    }
+
+    fn layers_over(&self) -> usize {
+        self.over
+    }
+
+    fn held(&self) -> std::io::Result<Vec<Pages>> {
+        self.sink.held()
+    }
+
+    fn wanted(&self, within: std::time::Duration) -> std::io::Result<Vec<Pages>> {
+        self.sink.wanted(within)
     }
 }
 
@@ -889,7 +1009,7 @@ mod tests {
         );
         assert!(!link.is_deleting(), "no longer said as being deleted");
     }
-    use crate::engine::{EngineConfig, NodeName, PageSink, PageSource};
+    use crate::engine::{Beneath, EngineConfig, Have, NodeName, PageSource};
     use crate::vhost;
 
     struct Panicking;
@@ -897,6 +1017,14 @@ mod tests {
     impl Module for Panicking {
         fn outgoing(&self, layer: &MemoryLayerName) -> std::io::Result<Box<dyn PageSource>> {
             panic!("the module broke on {layer}");
+        }
+
+        fn is_whole(&self, _: &MemoryLayerName) -> bool {
+            false
+        }
+
+        fn beneath(&self, _: &MemoryLayerName) -> std::io::Result<Box<dyn Beneath>> {
+            Err(std::io::Error::other("no memory is read here"))
         }
 
         fn incoming(&self, _: &MemoryLayerName) -> std::io::Result<Box<dyn PageSink>> {
@@ -938,8 +1066,14 @@ mod tests {
         ));
         let orders = Orders::new(engine, link.clone(), Arc::new(Panicking), blocks);
         let layer = MemoryLayerName::try_from("mem_panics".to_owned()).unwrap();
-        orders.order(Order::Save(layer.clone()));
-        orders.order(Order::Save(layer));
+        let save = Order::Save {
+            layer,
+            touched: wire::Touched::default(),
+            under: Vec::new(),
+            small: 0,
+        };
+        orders.order(save.clone());
+        orders.order(save);
         let started = Instant::now();
         while link.failures().len() < 2 {
             assert!(
@@ -977,8 +1111,26 @@ mod tests {
         }
     }
 
+    impl Beneath for NoPages {
+        fn have(&self, _: u64) -> std::io::Result<Have> {
+            Ok(Have::default())
+        }
+
+        fn read(&self, _: u64, _: &mut [u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     impl Module for HeldWhole {
         fn outgoing(&self, _: &MemoryLayerName) -> std::io::Result<Box<dyn PageSource>> {
+            Ok(Box::new(NoPages))
+        }
+
+        fn is_whole(&self, _: &MemoryLayerName) -> bool {
+            true
+        }
+
+        fn beneath(&self, _: &MemoryLayerName) -> std::io::Result<Box<dyn Beneath>> {
             Ok(Box::new(NoPages))
         }
 
@@ -1010,7 +1162,10 @@ mod tests {
         ));
         let orders = Orders::new(engine, link.clone(), Arc::new(HeldWhole), blocks);
         let layer = MemoryLayerName::try_from("mem_here".to_owned()).unwrap();
-        orders.order(Order::Bring(vec![layer.clone()]));
+        orders.order(Order::Bring {
+            layers: vec![layer.clone()],
+            ahead: false,
+        });
         let started = Instant::now();
         while !link.said_here(&layer) {
             assert!(

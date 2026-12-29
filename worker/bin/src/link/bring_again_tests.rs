@@ -15,12 +15,10 @@ fn worker(directory: &tempfile::TempDir) -> Local {
 }
 
 fn bring(layers: &[&str]) -> Order {
-    Order::Bring(
-        layers
-            .iter()
-            .map(|layer| MemoryLayerName::from(*layer))
-            .collect(),
-    )
+    Order::Bring {
+        layers: layers.iter().map(|layer| (*layer).into()).collect(),
+        ahead: false,
+    }
 }
 
 async fn here(cluster: &Local, heard: &Hearing, layer: &str) {
@@ -75,10 +73,11 @@ async fn what_is_left_of_a_bring_is_given_to_the_storage_server_that_comes_back(
     );
 }
 
-/// Two brings of one layer wait at once, the second wake's own included:
-/// each is given again as the rest of its own, never taken for the other's.
+/// Two wakes wait for one layer at once: it is given again once, with the
+/// later one's order, as one word answers both; and never is a layer of the
+/// one taken for the other's.
 #[tokio::test]
-async fn two_brings_of_one_layer_are_each_given_again() {
+async fn a_layer_two_brings_wait_for_is_given_again_once() {
     let directory = tempfile::tempdir().unwrap();
     let cluster = worker(&directory);
     // Two wakes over a base, the first one's top here.
@@ -93,14 +92,14 @@ async fn two_brings_of_one_layer_are_each_given_again() {
     here(&cluster, &heard, "mem_top1").await;
     assert_eq!(
         given_again(&heard, &sent),
-        [bring(&["mem_base"]), second],
-        "the first wake's rest, and the second's whole"
+        [second],
+        "what is left of the first wake's is in the second's"
     );
     // One bring of the base, then one of the base and a top: nothing here.
     let heard = Hearing::default();
     let (base, more) = (bring(&["mem_base"]), bring(&["mem_base", "mem_top"]));
     heard.ordered(&base);
     heard.ordered(&more);
-    let sent = [(base.clone(), None), (more.clone(), None)];
-    assert_eq!(given_again(&heard, &sent), [base, more], "both, as sent");
+    let sent = [(base, None), (more.clone(), None)];
+    assert_eq!(given_again(&heard, &sent), [more], "the base with its top");
 }

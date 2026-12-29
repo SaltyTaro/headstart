@@ -4,7 +4,7 @@
 use super::*;
 
 /// A worker that is not running, and its shared part: what the give-ups use.
-fn alone(
+pub(super) fn alone(
     directory: &tempfile::TempDir,
 ) -> (Arc<Local>, FakeMemory, Arc<Shared<Local, FakeProcesses>>) {
     let local = Arc::new(
@@ -39,7 +39,7 @@ fn alone(
 }
 
 /// Layer `name` in the host module and listed here by the cluster, whole.
-fn listed_here(local: &Local, memory: &FakeMemory, name: &str) -> MemoryLayerName {
+pub(super) fn listed_here(local: &Local, memory: &FakeMemory, name: &str) -> MemoryLayerName {
     let layer = MemoryLayerName::from(name);
     memory.0.lock().unwrap().layers.insert(layer.clone());
     local
@@ -278,7 +278,7 @@ async fn bringing_a_layer_being_forgotten_waits_and_finds_it_gone() {
     let mut hand = hand(&shared);
     let _ = tokio::time::timeout(
         Duration::from_secs(2),
-        hand.bring_once(std::slice::from_ref(&layer)),
+        hand.bring_once(std::slice::from_ref(&layer), None),
     )
     .await;
     assert!(

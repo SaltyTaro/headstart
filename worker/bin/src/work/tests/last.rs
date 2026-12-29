@@ -448,6 +448,11 @@ async fn a_machine_whose_last_came_runs_on_being_told_with_the_memory_and_state_
         "held.json is written in the window: {windows:?}"
     );
     coming.ran_from_its_last();
+    let afresh = coming.memory.0.lock().unwrap().afresh.clone();
+    assert!(
+        matches!(&afresh[..], [(_, false)]),
+        "what it touches first is told from its start here on, and its memory is not unmapped for that while it is held still: {afresh:?}"
+    );
     coming.end().await;
 }
 

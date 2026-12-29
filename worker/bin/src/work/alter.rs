@@ -7,7 +7,7 @@ use virtax_init_proto::init;
 use virtax_machine::proto as machine;
 use virtax_vmm as vmm;
 
-use super::{Hand, STILL_AFTER, durable, lock, phase, refused};
+use super::{Hand, STILL_AFTER, Shared, durable, lock, phase, refused};
 use crate::cluster::Cluster;
 use crate::link::Order;
 use crate::names::*;
@@ -87,6 +87,51 @@ impl Told {
                 .iter()
                 .any(|set| NetName::from(set.net.as_str()) == net.name),
         }
+    }
+}
+
+impl<C: Cluster, P: Processes> Shared<C, P> {
+    /// Makes the tap of machine `id`'s `net`, and sets it up.
+    pub(super) fn tap(&self, id: &MachineId, net: &Net) -> anyhow::Result<String> {
+        let tap = crate::vmm::tap_name(&self.parts.paths.taps, &id.0, &net.name.0);
+        // A tap the record lists is not taken as there: the record outlives
+        // a host's restart, which takes every tap with it, and a vmm that
+        // opens a tap that is not there makes a bare one, down.
+        let listed = {
+            let mut held = lock(&self.held);
+            let entry = held.0.entry(id.clone()).or_default();
+            let listed = entry.taps.contains(&tap);
+            if !listed {
+                entry.taps.push(tap.clone());
+            }
+            listed
+        };
+        match &self.parts.network {
+            Some(network) => {
+                let address = net
+                    .address
+                    .parse()
+                    .map_err(|_| anyhow!("{} is not an address of a net", net.address))?;
+                let scope = crate::net::scope_of_net(net)
+                    .ok_or_else(|| anyhow!("net {} of {id} names no routed network", net.name))?;
+                if listed && !self.parts.processes.has_tap(&tap) {
+                    tracing::warn!(%id, %tap, "a tap the record lists is not here, as after the host started again: it is made and set up");
+                }
+                network.lock().expect("the network is not poisoned").tap(
+                    &tap.parse()?,
+                    scope,
+                    address,
+                )?;
+            }
+            None if listed && self.parts.processes.has_tap(&tap) => {}
+            None => {
+                if listed {
+                    tracing::warn!(%id, %tap, "a tap the record lists is not here, as after the host started again: it is made");
+                }
+                self.parts.processes.make_tap(&tap)?;
+            }
+        }
+        Ok(tap)
     }
 }
 
@@ -431,48 +476,6 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 told
             }),
         )
-    }
-
-    pub(super) fn tap(&mut self, id: &MachineId, net: &Net) -> anyhow::Result<String> {
-        let tap = crate::vmm::tap_name(&self.parts.paths.taps, &id.0, &net.name.0);
-        // A tap the record lists is not taken as there: the record outlives
-        // a host's restart, which takes every tap with it, and a vmm that
-        // opens a tap that is not there makes a bare one, down.
-        let listed = {
-            let mut held = lock(&self.held);
-            let entry = held.0.entry(id.clone()).or_default();
-            let listed = entry.taps.contains(&tap);
-            if !listed {
-                entry.taps.push(tap.clone());
-            }
-            listed
-        };
-        match &self.parts.network {
-            Some(network) => {
-                let address = net
-                    .address
-                    .parse()
-                    .map_err(|_| anyhow!("{} is not an address of a net", net.address))?;
-                let scope = crate::net::scope_of_net(net)
-                    .ok_or_else(|| anyhow!("net {} of {id} names no routed network", net.name))?;
-                if listed && !self.parts.processes.has_tap(&tap) {
-                    tracing::warn!(%id, %tap, "a tap the record lists is not here, as after the host started again: it is made and set up");
-                }
-                network.lock().expect("the network is not poisoned").tap(
-                    &tap.parse()?,
-                    scope,
-                    address,
-                )?;
-            }
-            None if listed && self.parts.processes.has_tap(&tap) => {}
-            None => {
-                if listed {
-                    tracing::warn!(%id, %tap, "a tap the record lists is not here, as after the host started again: it is made");
-                }
-                self.parts.processes.make_tap(&tap)?;
-            }
-        }
-        Ok(tap)
     }
 
     pub(super) fn untap(&self, tap: &str) {

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use virtax_host_module::MemoryLayerName;
 use virtax_machine::VolumeName;
 
@@ -6,6 +8,17 @@ use crate::engine::{
     NoSuchPoint, NoSuchVolume, NodeName, PointId, PoolFull, PoolName, SeenFile, Segment, Tail,
     Told, Use, Volume,
 };
+
+/// The pages a machine touched first of its memory, by their numbers, in
+/// order; as many as they may be, only their count is ever printed.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Touched(pub Arc<[u32]>);
+
+impl std::fmt::Debug for Touched {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "{} pages", self.0.len())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("the worker sent a message that cannot be read: {0}")]
@@ -41,6 +54,10 @@ pub fn point_id(name: String) -> Result<PointId, Unreadable> {
 
 pub fn memory_layer_name(name: String) -> Result<MemoryLayerName, Unreadable> {
     MemoryLayerName::try_from(name).map_err(|_| Unreadable("a layer of memory with a bad name"))
+}
+
+fn memory_layer_names(names: Vec<String>) -> Result<Vec<MemoryLayerName>, Unreadable> {
+    names.into_iter().map(memory_layer_name).collect()
 }
 
 fn any_layer(layer: Option<crate::AnyLayer>) -> Result<AnyLayer, Unreadable> {
@@ -406,6 +423,9 @@ pub fn told(told: &Told) -> crate::Told {
             Told::Here(layer) => crate::told::Told::Here(crate::TellHere {
                 layer: layer.as_str().to_owned(),
             }),
+            Told::Coming(layer) => crate::told::Told::Coming(crate::TellComing {
+                layer: layer.as_str().to_owned(),
+            }),
             Told::Local(layers) => crate::told::Told::Local(crate::TellLocal {
                 layers: layers.iter().map(any_layer_out).collect(),
                 holds_until_resumed: true,
@@ -506,8 +526,20 @@ pub enum Order {
         live: LayerName,
         if_written: bool,
     },
-    Save(MemoryLayerName),
-    Bring(Vec<MemoryLayerName>),
+    Save {
+        layer: MemoryLayerName,
+        /// What its machine touched first: saved ahead of the rest.
+        touched: Touched,
+        /// The layers under it, the next one first.
+        under: Vec<MemoryLayerName>,
+        /// How many of them, from the first, are small.
+        small: usize,
+    },
+    Bring {
+        layers: Vec<MemoryLayerName>,
+        /// A machine is to start over them before all of them has come.
+        ahead: bool,
+    },
     Keep {
         point: PointId,
         state: Vec<u8>,
@@ -589,13 +621,16 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
             live: layer_name(freeze.live)?,
             if_written: freeze.if_written,
         }),
-        Some(crate::ordered::Order::Save(save)) => memory_layer_name(save.layer).map(Order::Save),
-        Some(crate::ordered::Order::Bring(bring)) => bring
-            .layers
-            .into_iter()
-            .map(memory_layer_name)
-            .collect::<Result<_, _>>()
-            .map(Order::Bring),
+        Some(crate::ordered::Order::Save(save)) => Ok(Order::Save {
+            layer: memory_layer_name(save.layer)?,
+            touched: Touched(save.touched.into()),
+            under: memory_layer_names(save.under)?,
+            small: save.small as usize,
+        }),
+        Some(crate::ordered::Order::Bring(bring)) => Ok(Order::Bring {
+            layers: memory_layer_names(bring.layers)?,
+            ahead: bring.ahead,
+        }),
         Some(crate::ordered::Order::Keep(keep)) => Ok(Order::Keep {
             point: point_id(keep.point)?,
             state: keep.state,

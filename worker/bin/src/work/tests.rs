@@ -461,6 +461,7 @@ mod last;
 mod layers;
 mod let_go;
 mod machines;
+mod on_the_way;
 mod overtaken;
 mod own_points;
 mod pages;
@@ -473,6 +474,7 @@ mod regions;
 mod restarted;
 mod runs;
 mod services;
+mod settling;
 mod shown;
 mod signed;
 mod slowed;
@@ -550,6 +552,26 @@ struct Module {
     /// A run written while a round reads the machine's memory: the first read
     /// writes it, once.
     during_read: Vec<(u64, u64)>,
+    /// The layers held of which not all has come yet.
+    coming: BTreeSet<MemoryLayerName>,
+    /// What every machine touched first of its memory.
+    trail: Vec<u32>,
+    /// What the machine touches from each time on that a trail begins afresh,
+    /// one after another.
+    touches_next: VecDeque<Vec<u32>>,
+    /// What it touches from each time on that it is unmapped for that, once
+    /// `touches_next` says nothing more.
+    touches_again: Vec<u32>,
+    /// How many of the next asks for a trail fail.
+    trail_fails: usize,
+    /// How long it takes to unmap a region for its trail to begin afresh, and
+    /// whether that is under way.
+    unmapping_takes: Option<Duration>,
+    unmapping: bool,
+    /// The regions whose trail began afresh, and whether they were unmapped.
+    afresh: Vec<(RegionName, bool)>,
+    /// When each did.
+    afresh_at: Vec<Instant>,
     /// What each region's own layer holds, as runs.
     own_holds: Vec<(u64, u64)>,
     /// What these layers hold, as runs, in place of `own_holds` for any of
@@ -779,6 +801,9 @@ impl Memory for FakeMemory {
     ) -> anyhow::Result<Made> {
         self.giving_up();
         let mut module = self.0.lock().unwrap();
+        if let Some(coming) = layers.iter().find(|layer| module.coming.contains(*layer)) {
+            bail!("not all of layer {coming} is here");
+        }
         let (under, own) = module
             .regions
             .get(region)
@@ -981,6 +1006,50 @@ impl Memory for FakeMemory {
         answer
     }
 
+    fn has(&self, layer: &MemoryLayerName) -> anyhow::Result<Has> {
+        let module = self.0.lock().unwrap();
+        Ok(match module.layers.contains(layer) {
+            true if module.coming.contains(layer) => Has::Some,
+            true => Has::All,
+            false => Has::None,
+        })
+    }
+
+    fn trail(&self, region: &RegionName) -> anyhow::Result<Vec<u32>> {
+        let mut module = self.0.lock().unwrap();
+        if let Some(fewer) = module.trail_fails.checked_sub(1) {
+            module.trail_fails = fewer;
+            bail!("the module does not say what was touched of {region}");
+        }
+        Ok(module.trail.clone())
+    }
+
+    fn restart_trail(&self, region: &RegionName, unmap: bool) -> anyhow::Result<()> {
+        let takes = {
+            let mut module = self.0.lock().unwrap();
+            assert!(
+                module.regions.contains_key(region),
+                "no such region {region}"
+            );
+            let takes = module.unmapping_takes.filter(|_| unmap);
+            module.unmapping = takes.is_some();
+            takes
+        };
+        if let Some(takes) = takes {
+            std::thread::sleep(takes);
+        }
+        let mut module = self.0.lock().unwrap();
+        module.unmapping = false;
+        module.afresh.push((region.clone(), unmap));
+        module.afresh_at.push(Instant::now());
+        let again = match unmap {
+            true => module.touches_again.clone(),
+            false => Vec::new(),
+        };
+        module.trail = module.touches_next.pop_front().unwrap_or(again);
+        Ok(())
+    }
+
     fn forget(&self, layer: &MemoryLayerName) -> anyhow::Result<Outcome> {
         self.giving_up();
         assert!(
@@ -999,6 +1068,7 @@ impl Memory for FakeMemory {
             (true, _) => Outcome::InUse,
             (false, true) => {
                 module.layers.remove(layer);
+                module.coming.remove(layer);
                 Outcome::Done
             }
             (false, false) => Outcome::Missing,
@@ -1017,6 +1087,8 @@ struct Held {
     taken_state: Option<Vec<u8>>,
     did: Vec<Did>,
     ran: bool,
+    /// The commands run in its machine.
+    commands: Vec<Vec<String>>,
     held_taps: Vec<String>,
     boots: u64,
     called_not_running: usize,
@@ -1141,6 +1213,14 @@ struct States {
 }
 
 const STATE_BYTES: usize = 32 << 10;
+
+/// The state a stand-in vmm gives of its machine, unless it has [`States`].
+fn given_state() -> Vec<u8> {
+    virtax_vmm::saved::encode(&virtax_vmm::proto::saved::State {
+        cpus: 7,
+        ..Default::default()
+    })
+}
 
 impl States {
     /// The state of `machine` as a save gives it: the same bytes while the
@@ -1794,7 +1874,7 @@ impl Vmm for FakeVmm {
                     .ok_or_else(|| Status::failed_precondition("this vmm has no machine"))?;
                 states.save(&machine)?
             }
-            None => vec![7, 7, 7],
+            None => given_state(),
         };
         Ok(Response::new(vmm::Saved { bytes }))
     }
@@ -2007,6 +2087,21 @@ impl Vmm for FakeVmm {
                 },
             )]))));
         }
+        if said.method == "/virtax.init.Init/Exec" {
+            let exec = init::ExecRequest::decode(said.said.unwrap_or_default().bytes.as_slice())
+                .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            self.0.lock().unwrap().commands.push(exec.command);
+            let ended = init::Written {
+                written: Some(init::written::Written::Exited(init::Exited {
+                    exited: Some(init::exited::Exited::Code(0)),
+                })),
+            };
+            return Ok(Response::new(Box::pin(tokio_stream::iter([Ok(
+                vmm::Characters {
+                    bytes: ended.encode_to_vec(),
+                },
+            )]))));
+        }
         let said = Some(said)
             .filter(|said| said.method == "/virtax.init.Init/Begin")
             .and_then(|said| said.said)
@@ -2062,6 +2157,9 @@ struct FakeProcesses {
     /// How each of its vmms says its machine is built, as a vmm that can
     /// hand its machine over straight does; none says when none.
     says_built: Option<vmm::AsBuilt>,
+    /// Since when each of its vmms keeps a processor busy for half of the
+    /// time; none does when none.
+    busy_since: Arc<Mutex<Option<Instant>>>,
 }
 
 impl FakeProcesses {
@@ -2101,6 +2199,22 @@ impl FakeProcesses {
 
     fn count(&self) -> usize {
         self.running.lock().unwrap().len()
+    }
+
+    /// The commands run in `machine`, in order.
+    fn commands(&self, machine: &str) -> Vec<Vec<String>> {
+        self.running
+            .lock()
+            .unwrap()
+            .values()
+            .map(|(_, vmm)| vmm.0.lock().unwrap())
+            .filter(|held| {
+                held.holding
+                    .as_ref()
+                    .is_some_and(|(holding, _)| holding.id == machine)
+            })
+            .flat_map(|held| held.commands.clone())
+            .collect()
     }
 
     /// The shares the vmm of `machine` was told its processors run, in order.
@@ -2156,6 +2270,11 @@ impl Processes for FakeProcesses {
             .unwrap()
             .clone()
             .unwrap_or_else(|| std::env::temp_dir().join("virtax-fake-assets"))
+    }
+
+    fn worked(&self, _: &Path) -> anyhow::Result<Duration> {
+        let since = *self.busy_since.lock().unwrap();
+        Ok(since.map_or(Duration::ZERO, |since| since.elapsed() / 2))
     }
 
     fn make_tap(&self, tap: &str) -> anyhow::Result<()> {
@@ -2307,6 +2426,12 @@ struct Here {
     bringing_slowly: bool,
     saving_slowly: bool,
     brings: Vec<String>,
+    /// What each Save said was touched first, and of which layers under it.
+    touched: Vec<(Vec<u32>, Vec<String>)>,
+    /// How many of those were said to be small.
+    small: Vec<u32>,
+    /// The layers of each Bring, as ordered.
+    brought: Vec<Vec<String>>,
     fetches: Vec<String>,
     freezes: usize,
     dropping_slowly: bool,
@@ -2316,6 +2441,11 @@ struct Here {
     /// Every Bring is answered as failed, as a storage server that cannot
     /// read the layer from the pool answers it.
     bring_refused: bool,
+    /// A layer ordered brought ahead is told coming, and here only once the
+    /// test tells it: the storage server reads it from a slow pool.
+    says_coming: bool,
+    /// A Bring is answered nothing at all, until the test does.
+    bring_unanswered: bool,
     freezing_fails: bool,
     refused_freezes: usize,
     refused_keeps: usize,
@@ -2881,7 +3011,12 @@ impl FakeStorage {
                     ..Default::default()
                 }))]
             }
-            O::Save(save) => vec![whole(wire::any_layer::Kind::Memory(save.layer))],
+            O::Save(save) => {
+                let mut here = self.here.lock().unwrap();
+                here.touched.push((save.touched, save.under));
+                here.small.push(save.small);
+                vec![whole(wire::any_layer::Kind::Memory(save.layer))]
+            }
             O::Bring(bring) if self.here.lock().unwrap().bring_refused => {
                 vec![told(wire::told::Told::Failed(wire::TellFailed {
                     order: Some(wire::Ordered {
@@ -2893,15 +3028,20 @@ impl FakeStorage {
                 }))]
             }
             O::Bring(bring) => {
-                self.here
-                    .lock()
-                    .unwrap()
-                    .brings
-                    .extend(bring.layers.iter().cloned());
+                let mut here = self.here.lock().unwrap();
+                here.brings.extend(bring.layers.iter().cloned());
+                here.brought.push(bring.layers.clone());
+                if here.bring_unanswered {
+                    return Vec::new();
+                }
+                let coming = here.says_coming && bring.ahead;
                 bring
                     .layers
                     .into_iter()
-                    .map(|layer| told(wire::told::Told::Here(wire::TellHere { layer })))
+                    .map(|layer| match coming {
+                        true => told(wire::told::Told::Coming(wire::TellComing { layer })),
+                        false => told(wire::told::Told::Here(wire::TellHere { layer })),
+                    })
                     .collect()
             }
             O::Forget(forget) => {
@@ -3370,7 +3510,7 @@ async fn the_worker_creates_captures_carries_on_hibernates_wakes_and_removes_mac
     let state = local.state();
     let taken = state.points[&PointId::from("p")].taken.clone().unwrap();
     assert_eq!(taken.memory[0].layers, first[0].layers);
-    assert_eq!(taken.state, Saved(vec![7, 7, 7]));
+    assert_eq!(taken.state, Saved(given_state()));
     let m = &state.machines[&MachineId::from("m")];
     assert_eq!(m.phase, Phase::Running);
     assert_eq!(m.regions[0].layers.len(), 2);
@@ -6980,6 +7120,8 @@ struct Bench {
     here: Arc<Mutex<Here>>,
     kept: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     stop: CancellationToken,
+    /// Ends the storage server beside it.
+    serving_stop: CancellationToken,
     working: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
 
@@ -6999,6 +7141,16 @@ impl Bench {
         silences: Silences,
         before: impl FnOnce(&Path, &Arc<Local>, &Arc<Mutex<Here>>),
     ) -> Self {
+        Self::set_up(silences, before, |worker| worker).await
+    }
+
+    /// As [`Self::prepared`], with the worker set up as `set` says before it
+    /// starts.
+    async fn set_up(
+        silences: Silences,
+        before: impl FnOnce(&Path, &Arc<Local>, &Arc<Mutex<Here>>),
+        set: impl FnOnce(Worker<Local, FakeProcesses>) -> Worker<Local, FakeProcesses>,
+    ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let local = Arc::new(
             Local::open(
@@ -7008,8 +7160,7 @@ impl Bench {
             )
             .unwrap(),
         );
-        let stop = CancellationToken::new();
-        let link_at = directory.path().join("link.sock");
+        let serving_stop = CancellationToken::new();
         let here: Arc<Mutex<Here>> = Arc::default();
         let kept: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::default();
         let storage = FakeStorage {
@@ -7018,41 +7169,23 @@ impl Bench {
             here: here.clone(),
             lives: Arc::default(),
         };
-        let (at, serving_stop) = (link_at.clone(), stop.clone());
+        let (at, ends) = (directory.path().join("link.sock"), serving_stop.clone());
         tokio::spawn(async move {
             virtax_program::serve_unix(
                 tonic::transport::Server::builder().add_service(StorageLinkServer::new(storage)),
                 &at,
-                serving_stop,
+                ends,
             )
             .await
         });
         before(directory.path(), &local, &here);
         let processes = Arc::new(FakeProcesses::default());
         let memory = FakeMemory::default();
-        let worker = Worker::new(Parts {
-            cluster: local.clone(),
-            link: Link::open(link_at, local.clone()),
-            memory: Arc::new(memory.clone()),
-            processes: processes.clone(),
-            paths: Paths {
-                vmm: "virtax-vmm".into(),
-                vmms: directory.path().join("vmm"),
-                blocks: directory.path().join("blocks.sock"),
-                held: directory.path().join("held.json"),
-                taps: "vx".into(),
-            },
-            spare: 1,
-            sockets: Sockets::default(),
-            maker: None,
-            network: None,
-            nets: nets(),
-        })
-        .unwrap()
-        .with_silences(silences);
+        let worker = Self::worker(directory.path(), &local, &processes, &memory);
         let runs = crate::work::runs::Runs::default();
-        let worker = worker.with_runs(runs.clone()).unwrap();
-        let shared = Arc::clone(&worker.shared);
+        let worker = worker.with_silences(silences).with_runs(runs.clone());
+        let worker = set(worker.unwrap());
+        let (shared, stop) = (Arc::clone(&worker.shared), CancellationToken::new());
         let working = tokio::spawn(worker.work(stop.clone()));
         Self {
             shared,
@@ -7064,8 +7197,55 @@ impl Bench {
             here,
             kept,
             stop,
+            serving_stop,
             working,
         }
+    }
+
+    /// A worker over what is in `directory`, and beside its storage server.
+    fn worker(
+        directory: &Path,
+        local: &Arc<Local>,
+        processes: &Arc<FakeProcesses>,
+        memory: &FakeMemory,
+    ) -> Worker<Local, FakeProcesses> {
+        Worker::new(Parts {
+            cluster: local.clone(),
+            link: Link::open(directory.join("link.sock"), local.clone()),
+            memory: Arc::new(memory.clone()),
+            processes: processes.clone(),
+            paths: Paths {
+                vmm: "virtax-vmm".into(),
+                vmms: directory.join("vmm"),
+                blocks: directory.join("blocks.sock"),
+                held: directory.join("held.json"),
+                taps: "vx".into(),
+            },
+            spare: 1,
+            sockets: Sockets::default(),
+            maker: None,
+            network: None,
+            nets: nets(),
+        })
+        .unwrap()
+    }
+
+    /// Its worker ends, and is started again as `set` says, over the machines
+    /// it left running.
+    async fn started_again(
+        mut self,
+        set: impl FnOnce(Worker<Local, FakeProcesses>) -> Worker<Local, FakeProcesses>,
+    ) -> Self {
+        self.stop.cancel();
+        (&mut self.working).await.unwrap().unwrap();
+        let directory = self._directory.path();
+        let worker = Self::worker(directory, &self.local, &self.processes, &self.memory);
+        self.runs = crate::work::runs::Runs::default();
+        let worker = set(worker.with_runs(self.runs.clone()).unwrap());
+        self.shared = Arc::clone(&worker.shared);
+        self.stop = CancellationToken::new();
+        self.working = tokio::spawn(worker.work(self.stop.clone()));
+        self
     }
 
     async fn create(&self, machine: &str, address: &str) {
@@ -7114,6 +7294,7 @@ impl Bench {
 
     async fn end(self) {
         self.stop.cancel();
+        self.serving_stop.cancel();
         self.working.await.unwrap().unwrap();
     }
 }
@@ -7512,6 +7693,8 @@ async fn a_machine_that_restarted_itself_is_begun_again() {
         1,
         "nothing is begun again while the machine has not restarted"
     );
+    let afresh = || bench.memory.0.lock().unwrap().afresh.len();
+    assert_eq!(afresh(), 1, "what it touched as it booted is forgotten");
     held.lock().unwrap().boots += 1;
     tokio::time::timeout(Duration::from_secs(15), async {
         while began(&held) < 2 {
@@ -7520,6 +7703,13 @@ async fn a_machine_that_restarted_itself_is_begun_again() {
     })
     .await
     .expect("a machine that booted again is begun again");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while afresh() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("and what it touched as it did is forgotten too");
     bench.end().await;
 }
 

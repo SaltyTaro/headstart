@@ -205,6 +205,9 @@ pub enum Told {
         of: Option<Vec<(PoolName, u64)>>,
     },
     Here(MemoryLayerName),
+    /// The host module knows every page of the layer, which is being brought:
+    /// a machine may run over it, though not all of it is here yet.
+    Coming(MemoryLayerName),
     /// A point's state in the pool, with every place it is made of when this
     /// storage server knows them all, and none at all when it does not.
     Kept {

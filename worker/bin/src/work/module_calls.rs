@@ -38,6 +38,48 @@ pub(super) async fn written(
     .await
 }
 
+/// The pages the machine of each of `regions` touched first so far, by their
+/// numbers, in that order.
+pub(super) async fn touched(
+    memory: &Arc<dyn Memory>,
+    regions: Vec<RegionName>,
+) -> anyhow::Result<Vec<(RegionName, Vec<u32>)>> {
+    let memory = Arc::clone(memory);
+    blocking(move || {
+        regions
+            .into_iter()
+            .map(|region| anyhow::Ok((region.clone(), memory.trail(&region)?)))
+            .collect()
+    })
+    .await
+}
+
+/// As [`touched`], with how many places of the module's notes that takes.
+pub(super) async fn noted(
+    memory: &Arc<dyn Memory>,
+    regions: Vec<RegionName>,
+) -> anyhow::Result<Vec<(Vec<u32>, usize)>> {
+    let memory = Arc::clone(memory);
+    blocking(move || regions.iter().map(|region| memory.noted(region)).collect()).await
+}
+
+/// Has each of `regions` tell what its machine touches first from now on,
+/// whatever touched it before; with `unmap`, what the machine touched itself
+/// too.
+pub(super) async fn touched_afresh(
+    memory: &Arc<dyn Memory>,
+    regions: Vec<RegionName>,
+    unmap: bool,
+) -> anyhow::Result<()> {
+    let memory = Arc::clone(memory);
+    blocking(move || {
+        regions
+            .iter()
+            .try_for_each(|region| memory.restart_trail(region, unmap))
+    })
+    .await
+}
+
 /// The runs each of `layers` holds of its own, each layer given with where
 /// its region starts in the machine's memory.
 pub(super) async fn holding(

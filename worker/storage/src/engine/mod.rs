@@ -5,11 +5,13 @@ mod disk;
 mod engine;
 mod extents;
 mod format;
+mod gathered;
 #[cfg(feature = "testing")]
 pub use format::{BLOCK, SegmentHeader, SegmentKind};
 mod import;
 mod layer;
 mod memory;
+mod pace;
 mod pieces;
 mod pin;
 mod place;
@@ -19,6 +21,7 @@ pub mod serving;
 mod shared;
 mod state;
 mod store;
+mod turns;
 mod usage;
 
 use std::collections::HashMap;
@@ -35,6 +38,7 @@ pub use disk::{Chunks, Disk};
 pub use engine::{
     DropFor, Engine, Followed, InUse, Marks, Refused, Released, STOP_WAITS_MOST, Tail, holding,
 };
+pub use gathered::{Beneath, Gathered, Have};
 pub use import::Imported;
 pub use layer::NewestCheckpoint;
 #[cfg(feature = "testing")]
@@ -129,6 +133,8 @@ pub enum EngineError {
         #[source]
         source: io::Error,
     },
+    #[error("layer of memory {0} was forgotten on this worker while it was brought")]
+    Forgotten(MemoryLayerName),
     #[error("the engine has stopped")]
     Stopped,
 }
@@ -176,7 +182,40 @@ pub trait PageSource {
     fn read(&self, from: u64, into: &mut [u8]) -> io::Result<()>;
 }
 
+/// Where the pages of a layer of memory brought here go.
 pub trait PageSink: Sync {
     fn write(&self, from: u64, data: &[u8]) -> io::Result<()>;
     fn finish(&self) -> io::Result<()>;
+
+    /// Whether a machine is to start over the layer before all of it is here.
+    fn ahead(&self) -> bool {
+        false
+    }
+
+    /// Takes every page the layer will have, told ahead of them, in order;
+    /// says whether it does. A machine may run over the layer from then on,
+    /// and what its faults wait for is asked for by [`PageSink::wanted`].
+    fn expect(&self, _pages: &[Pages]) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    /// How many layers of the machine's lie over this one: the more there are,
+    /// the longer ago it used what is in this. What was gathered at the front
+    /// of the one with none over it is what it touches first as it starts.
+    fn layers_over(&self) -> usize {
+        0
+    }
+
+    /// The pages the layer has already, which need not come again: those a
+    /// storage server before this one laid. Asked once they are told ahead.
+    fn held(&self) -> io::Result<Vec<Pages>> {
+        Ok(Vec::new())
+    }
+
+    /// The pages machines have come to wait for since this was last asked;
+    /// waits up to `within` when there are none. It fails once the layer
+    /// wants no more: it is whole, or forgotten.
+    fn wanted(&self, _within: std::time::Duration) -> io::Result<Vec<Pages>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }

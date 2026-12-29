@@ -197,6 +197,14 @@ message TellHere {
   string layer = 1;
 }
 
+// The host module knows every page of a layer of memory being brought: a
+// machine may start over the layer, though most of it is still to come. Told
+// only for an OrderBring with `ahead`, once for each time the layer is
+// brought, and always before its Here, which still says that all of it came.
+message TellComing {
+  string layer = 1;
+}
+
 message TellFrozen {
   string volume = 1;
   string live = 2;
@@ -351,6 +359,7 @@ message Told {
     TellUnwritten unwritten = 24;
     TellUnchained unchained = 25;
     TellEmpty empty = 26;
+    TellComing coming = 27;
   }
 }
 
@@ -529,10 +538,27 @@ message OrderFreeze {
 
 message OrderSave {
   string layer = 1;
+  // The pages the layer's machine touched first after it last started, in
+  // order, each by its number from the layer's start: they are saved ahead of
+  // the layer's others, and those the layer lacks with them, from the first of
+  // `under` that has them. A machine that starts from the layer then has what
+  // it touches first with the first few megabytes. None from a worker of a
+  // build before; a server of a build before ignores it, and what follows.
+  repeated uint32 touched = 2;
+  // The layers of memory under it, the next one first.
+  repeated string under = 3;
+  // So many of `under`, from the first, are small: most of what they have was
+  // saved ahead there the last time, and it is not all saved once more.
+  uint32 small = 4;
 }
 
 message OrderBring {
   repeated string layers = 1;
+  // A machine is to start over the layers before all of them has come: each
+  // is told Coming once it may, and what its faults wait for is read first.
+  // False from a worker of a build before, which waits for Here. A server of
+  // a build before ignores it and never tells Coming.
+  bool ahead = 2;
 }
 
 message OrderKeep {

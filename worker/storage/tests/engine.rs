@@ -7,11 +7,11 @@ use std::time::{Duration, Instant};
 
 use virtax_machine::Bytes;
 use virtax_storage::engine::{
-    AnyLayer, Asking, Chain, Cluster, Disk, DiskError, DropFor, Engine, EngineConfig, EngineError,
-    FilePool, InUse, LOG_BOUND_PERCENT, LayerName, LocalLayer, MemoryLayerName, NoSuchDiskLayer,
-    NoSuchLayer, NoSuchPoint, NoSuchVolume, NodeName, PageSink, PageSource, Pages, PointId,
-    PoolFailure, PoolFull, PoolIo, PoolName, ReadDone, Readability, Refused, RoomKept, Segment,
-    Told, Use, Volume, VolumeName, WriteDone, readability,
+    AnyLayer, Asking, Beneath, Chain, Cluster, Disk, DiskError, DropFor, Engine, EngineConfig,
+    EngineError, FilePool, Gathered, Have, InUse, LOG_BOUND_PERCENT, LayerName, LocalLayer,
+    MemoryLayerName, NoSuchDiskLayer, NoSuchLayer, NoSuchPoint, NoSuchVolume, NodeName, PageSink,
+    PageSource, Pages, PointId, PoolFailure, PoolFull, PoolIo, PoolName, ReadDone, Readability,
+    Refused, RoomKept, Segment, Told, Use, Volume, VolumeName, WriteDone, readability,
 };
 
 #[macro_use]
@@ -5175,6 +5175,11 @@ mod power_loss;
 #[path = "engine/warm_bench.rs"]
 mod warm_bench;
 
+#[path = "engine/ahead.rs"]
+mod ahead;
+
+#[path = "engine/rounds.rs"]
+mod rounds;
 struct CrashingAtFrozen {
     inner: Arc<View>,
     armed: Arc<AtomicBool>,

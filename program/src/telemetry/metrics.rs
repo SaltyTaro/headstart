@@ -31,6 +31,9 @@ pub mod worker {
     pub const ROOT_DISK_TOTAL: &str = "virtax.worker.root_disk.total";
     pub const ROOT_DISK_AVAILABLE: &str = "virtax.worker.root_disk.available";
     pub const MACHINES: &str = "virtax.worker.machines";
+    /// Machines that run before all of their memory is here: they depend on
+    /// the pool until it is.
+    pub const MACHINES_MEMORY_TO_COME: &str = "virtax.worker.machines.memory_to_come";
     pub const VMM_START_DURATION: &str = "virtax.vmm.start.duration";
     pub const MACHINE_BEGIN_DURATION: &str = "virtax.machine.begin.duration";
     pub const IMAGE_CONVERT_DURATION: &str = "virtax.image.convert.duration";
@@ -57,6 +60,9 @@ pub mod storage {
     /// How long a machine's write waited for its disk's log to come within
     /// its bound in the pool.
     pub const WRITE_WAIT_DURATION: &str = "virtax.storage.write.wait.duration";
+    /// How long a machine that runs before all of its memory is here waited
+    /// for a piece of it to come from the pool.
+    pub const MEMORY_WAIT_DURATION: &str = "virtax.storage.memory.wait.duration";
     /// A bucket pool volume's requests to its store, as its client counts
     /// them (each retry and hedge one more), by `virtax.pool.volume`.
     pub const BUCKET_REQUESTS: &str = "virtax.storage.bucket.requests";

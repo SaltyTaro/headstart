@@ -1,4 +1,7 @@
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use virtio_queue::desc::split::Descriptor;
+use virtio_queue::{Queue, QueueT};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
 
 use super::Block;
@@ -9,6 +12,8 @@ pub const LARGEST: u64 = 32 << 20;
 const HEADER: u64 = 16;
 const RANGE: u64 = 16;
 const UNMAP: u32 = 1;
+/// The pages a machine's memory comes in.
+const GUEST_PAGE: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -108,6 +113,19 @@ impl Runs {
             done += len;
         }
         Ok(())
+    }
+
+    /// Waits until all of it is there, where some of the machine's memory is
+    /// still to come: to be read then, for as long as something is locked,
+    /// with no wait for it.
+    fn wait(&self, memory: &GuestMemoryMmap) {
+        for run in &self.0 {
+            let len = usize::try_from(run.len).unwrap_or(usize::MAX);
+            // One that is not in the machine's memory fails as it is read.
+            if let Ok(slice) = memory.get_slice(GuestAddress(run.at), len) {
+                touch(slice.ptr_guard().as_ptr(), len, false);
+            }
+        }
     }
 
     fn direct<T>(&self, memory: &GuestMemoryMmap, act: impl FnOnce(&mut [u8]) -> T) -> Option<T> {
@@ -317,6 +335,49 @@ fn serve<B: Block>(
     }
 }
 
+/// Waits until every page of the machine's memory that the `len` bytes at
+/// `start` lie in is there, by touching a byte of each, as it is `written`
+/// next or only read: a page touched for the one faults again for the other.
+/// `start` is to be mapped for so many bytes.
+///
+/// A machine may run before all of its memory has come. A page still to come
+/// is waited for here, with no lock held, and never while the disk copies
+/// into it: the disk holds locks then that the pool's threads take to hand
+/// over what they read, and that very page is among what they are to hand
+/// over. Nor while the machine's memory is kept mapped for a copy, which
+/// would keep it from being let go of for as long.
+pub(super) fn touch(start: *const u8, len: usize, written: bool) {
+    let to_next = start.align_offset(GUEST_PAGE);
+    let first = (to_next != 0 && len != 0).then_some(0);
+    for at in first.into_iter().chain((to_next..len).step_by(GUEST_PAGE)) {
+        // SAFETY: a byte that is mapped, as the caller says, whatever the
+        // machine writes there meanwhile: read for the wait alone, and then
+        // written as it is in one step.
+        unsafe {
+            let byte = start.add(at);
+            // Volatile, and nothing the compiler can tell to change nothing:
+            // it would leave either out.
+            _ = byte.read_volatile();
+            if written {
+                let nothing = std::hint::black_box(0);
+                AtomicU8::from_ptr(byte.cast_mut()).fetch_or(nothing, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Waits until the rings of `queue` are there: they are written as requests
+/// are answered, while the machine's memory is kept mapped for that.
+pub fn wait_for_rings(memory: &GuestMemoryMmap, queue: &Queue) {
+    let size = u64::from(queue.size());
+    let rings = [
+        (queue.desc_table(), 16 * size),
+        (queue.avail_ring(), 6 + 2 * size),
+        (queue.used_ring(), 6 + 8 * size),
+    ];
+    Runs(rings.map(|(at, len)| Run { at, len }).to_vec()).wait(memory);
+}
+
 fn read<B: Block>(
     memory: &GuestMemoryMmap,
     disk: &B,
@@ -328,7 +389,11 @@ fn read<B: Block>(
         return Err(Status::Failed);
     }
     let at = place(disk, sector, len)?;
-    if let Some(done) = data.direct(memory, |direct| disk.read(at, direct)) {
+    let direct = data.direct(memory, |direct| {
+        touch(direct.as_mut_ptr(), direct.len(), true);
+        disk.read(at, direct)
+    });
+    if let Some(done) = direct {
         return done.map_err(|error| failed(&error));
     }
     let mut buffer = vec![0u8; usize::try_from(len).map_err(|_| Status::Failed)?];
@@ -354,6 +419,7 @@ fn write<B: Block>(
     }
     let at = place(disk, sector, len)?;
     let mut buffer = vec![0u8; usize::try_from(len).map_err(|_| Status::Failed)?];
+    data.wait(memory);
     let (copied, landed) = mapped
         .copy_for_disk(|| data.gather(memory, &mut buffer))
         .ok_or(Status::Failed)?;
@@ -377,6 +443,7 @@ fn ranges<B: Block>(
         return Err(Status::Failed);
     }
     let mut bytes = vec![0u8; usize::try_from(len).map_err(|_| Status::Failed)?];
+    data.wait(memory);
     let (copied, _landed) = mapped
         .copy_for_disk(|| data.gather(memory, &mut bytes))
         .ok_or(Status::Failed)?;

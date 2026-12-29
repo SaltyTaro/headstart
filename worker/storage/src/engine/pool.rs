@@ -26,6 +26,9 @@ pub enum LetGo {
 pub type ReadDone = Box<dyn FnOnce(Result<Vec<u8>, PoolFailure>) + Send>;
 pub type WriteDone = Box<dyn FnOnce(Result<(), PoolFailure>) + Send>;
 
+/// How many bytes of writes keep a disk busy ([`PoolIo::writes_in_flight`]).
+pub(super) const A_DISKS_WRITES: u64 = 16 << 20;
+
 pub trait PoolIo: Send + Sync {
     fn size(&self) -> u64;
     /// Asks the volume for its size again, as when it was made larger while in
@@ -43,7 +46,7 @@ pub trait PoolIo: Send + Sync {
     /// MiB, a disk's, unless the pool is one a write takes longer to reach.
     /// A save flushes every this many bytes, or every 64 MiB if that is more.
     fn writes_in_flight(&self) -> u64 {
-        16 << 20
+        A_DISKS_WRITES
     }
 
     /// Whether a place given back reads as nothing at once (a bucket deletes
@@ -507,6 +510,15 @@ fn bucket_failure(error: virtax_bucket::BucketError) -> PoolFailure {
     PoolFailure(error.0)
 }
 
+/// Runs `work`, which reads from a bucket: behind the reads that are waited
+/// on, where it is background work ([`virtax_pool::in_background`]).
+fn as_soon_as_needed<T>(work: impl FnOnce() -> T) -> T {
+    match virtax_pool::class() {
+        virtax_pool::Class::Waited => work(),
+        virtax_pool::Class::Background => virtax_bucket::behind_others(work),
+    }
+}
+
 /// A pool volume in a bucket: its own writes are merged into whole pieces
 /// and put as the engine flushes; see [`virtax_bucket`].
 impl PoolIo for virtax_bucket::BucketPool {
@@ -519,7 +531,8 @@ impl PoolIo for virtax_bucket::BucketPool {
     }
 
     fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
-        virtax_bucket::BucketPool::read(self, at, into).map_err(bucket_failure)
+        as_soon_as_needed(|| virtax_bucket::BucketPool::read(self, at, into))
+            .map_err(bucket_failure)
     }
 
     fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
@@ -610,21 +623,12 @@ impl PoolIo for virtax_bucket::BucketPool {
     }
 
     fn read_then(&self, at: u64, len: usize, done: ReadDone) {
-        virtax_bucket::BucketPool::read_then(
-            self,
-            at,
-            len,
-            Box::new(move |read| done(read.map_err(bucket_failure))),
-        );
+        PoolIo::read_into_then(self, at, vec![0; len], done);
     }
 
     fn read_into_then(&self, at: u64, into: Vec<u8>, done: ReadDone) {
-        virtax_bucket::BucketPool::read_into_then(
-            self,
-            at,
-            into,
-            Box::new(move |read| done(read.map_err(bucket_failure))),
-        );
+        let done = Box::new(move |read: Result<_, _>| done(read.map_err(bucket_failure)));
+        as_soon_as_needed(|| virtax_bucket::BucketPool::read_into_then(self, at, into, done));
     }
 
     fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {

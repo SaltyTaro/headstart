@@ -18,7 +18,7 @@ use super::layer::{
     KEPT_FOR_FOLLOWER, Layer, Log, LogStats, Phase, Replay, keep_clean, newest_checkpoint, push,
     referenced, replay,
 };
-use super::place::{Found, PoolPlace, Stream};
+use super::place::{Behind, Found, PoolPlace, Stream};
 use super::shared::Shared;
 use super::store::{LayerStore, Opening, StoreError, escaped, unescaped};
 use super::{EngineConfig, EngineError};
@@ -69,6 +69,18 @@ const AHEAD_BODY: u64 = 1 << 20;
 /// before reading ahead.
 const READ_AHEAD: usize = 16;
 
+/// As [`READ_AHEAD`], where every pool is far away (a bucket): each answer
+/// takes tens of milliseconds, however many are asked for at once, so a chain
+/// is waited for once as long as it has no more layers than this.
+const READ_AHEAD_FAR: usize = 64;
+
+/// The map of a layer with little written, as most of a long chain's are, is
+/// read whole with the header of its segment.
+const MAP_BEHIND: Behind = Behind {
+    bytes: (64 << 10) - BLOCK,
+    others_later: false,
+};
+
 /// The engine's leave to read layers ahead of opening them: how many are
 /// held now, the most held at once, and how many were ever given.
 #[derive(Debug)]
@@ -92,11 +104,14 @@ impl ReadingAhead {
         })
     }
 
+    fn at_once(&self) -> usize {
+        self.limit.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// As many of `wanted` leaves as are free, never waiting.
     fn take(self: &Arc<Self>, wanted: usize) -> Vec<Ahead> {
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        let limit = self.limit.load(std::sync::atomic::Ordering::Relaxed);
-        let given = wanted.min(limit.saturating_sub(held.now));
+        let given = wanted.min(self.at_once().saturating_sub(held.now));
         held.now += given;
         held.most = held.most.max(held.now);
         held.given += given;
@@ -249,6 +264,10 @@ impl Engine {
             })?;
         }
         let pools = super::place::Pools::new(node, segment, pools)?;
+        let read_ahead = match pools.are_far() {
+            true => READ_AHEAD_FAR,
+            false => READ_AHEAD,
+        };
         let tight = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let writer = super::store::chunk_writer(Arc::clone(&tight));
         let volumes: Arc<Mutex<HashMap<VolumeName, Slot>>> = Arc::default();
@@ -280,7 +299,7 @@ impl Engine {
             tight,
             wanted: Arc::new((Mutex::new(0), std::sync::Condvar::new())),
             kept_room: Arc::default(),
-            reading_ahead: ReadingAhead::new(READ_AHEAD),
+            reading_ahead: ReadingAhead::new(read_ahead),
             pins: Arc::default(),
             copies: super::copies::Copies::default(),
             asked_again_most: Mutex::new(ASKED_AGAIN_MOST),
@@ -937,7 +956,10 @@ impl Engine {
             chain.live = Some(writing);
         }
         let mut frozen = Vec::with_capacity(chain.frozen.len());
-        for together in chain.frozen.chunks(READ_AHEAD) {
+        for together in chain
+            .frozen
+            .chunks(self.reading_ahead.at_once().max(READ_AHEAD))
+        {
             let mut read = self.read_ahead_of_opening(together, &segments);
             for name in together {
                 frozen.push(self.frozen_layer(name, &segments, read.remove(name))?);
@@ -1495,7 +1517,7 @@ impl Engine {
                 .map(|(name, ahead)| {
                     let any = AnyLayer::Disk((*name).clone());
                     let reading = scope.spawn(move || {
-                        let found = self.shared.find_all(&any, segments)?;
+                        let found = self.shared.find_all(&any, segments, MAP_BEHIND)?;
                         let map = (!found.map.is_empty())
                             .then(|| self.read_map(name, &found, AHEAD_BODY));
                         Ok((found, map))
@@ -1778,7 +1800,7 @@ impl Engine {
         // As the layer's first open: a place sealed for it that holds
         // another layer is passed over, and refused only while a segment its
         // map reaches has no place.
-        let found = self.shared.find_all(&any, &new)?;
+        let found = self.shared.find_all(&any, &new, Behind::default())?;
         for (ordinal, place) in &found.log {
             if lacking.contains(ordinal) {
                 layer.store.set_place(*ordinal, place.clone());
@@ -1837,7 +1859,10 @@ impl Engine {
                 let Read { found, map, _ahead } = read?;
                 (found, map, Some(_ahead))
             }
-            None => (self.shared.find_all(&any, segments)?, None, None),
+            None => {
+                let found = self.shared.find_all(&any, segments, MAP_BEHIND)?;
+                (found, None, None)
+            }
         };
         self.give_back_strays(name, &found);
         let end = found
@@ -2024,7 +2049,7 @@ impl Engine {
             return;
         };
         let any = AnyLayer::Disk(name.clone());
-        let found = match self.shared.find_all(&any, &segments) {
+        let found = match self.shared.find_all(&any, &segments, MAP_BEHIND) {
             Ok(found) if found.overwritten.is_empty() && found.strays.is_empty() => found,
             Ok(_) | Err(_) => return,
         };
@@ -2237,30 +2262,52 @@ impl Engine {
 
     /// The map of a frozen layer as the pool holds it in `found`: its head,
     /// and, when the head is the layer's and its body is at most `body_at_most`
-    /// bytes, its body (a larger one is read when the layer is opened).
+    /// bytes, its body (a larger one is read when the layer is opened). What
+    /// was read of it as it was found is not asked for again.
     fn read_map(&self, name: &LayerName, found: &Found, body_at_most: u64) -> MapRead {
         let layout = Stream {
             segment: self.shared.segment,
         };
-        let mut head = vec![0; BLOCK];
-        if let Err(error) = layout.read(&found.map, 0, &mut head) {
-            return MapRead {
-                head: Err(error),
-                body: None,
-            };
-        }
-        let body = match MapHeader::decode(&head) {
+        let mut read_now = Vec::new();
+        let begins = match &found.begins {
+            Some(begins) => begins,
+            None => {
+                read_now.resize(MAP_BEHIND.bytes.min(layout.room() as usize), 0);
+                let mut read = layout.read(&found.map, 0, &mut read_now);
+                if read.is_err() {
+                    // What lies past a short map may not read where that does.
+                    read_now.truncate(BLOCK);
+                    read = layout.read(&found.map, 0, &mut read_now);
+                }
+                if let Err(error) = read {
+                    return MapRead {
+                        head: Err(error),
+                        body: None,
+                    };
+                }
+                &read_now
+            }
+        };
+        let (head, behind) = begins.split_at(BLOCK.min(begins.len()));
+        let body = match MapHeader::decode(head) {
             Ok(header)
                 if header.tag == tag(name.as_str())
                     && header.stream_bytes() - BLOCK_U64 <= body_at_most =>
             {
                 let mut body = vec![0; (header.stream_bytes() - BLOCK_U64) as usize];
-                Some(layout.read(&found.map, BLOCK_U64, &mut body).map(|()| body))
+                let had = behind.len().min(body.len());
+                let (there, rest) = body.split_at_mut(had);
+                there.copy_from_slice(&behind[..had]);
+                let read = match rest.is_empty() {
+                    true => Ok(()),
+                    false => layout.read(&found.map, BLOCK_U64 + had as u64, rest),
+                };
+                Some(read.map(|()| body))
             }
             Ok(_) | Err(_) => None,
         };
         MapRead {
-            head: Ok(head),
+            head: Ok(head.to_vec()),
             body,
         }
     }
@@ -2809,7 +2856,7 @@ impl Engine {
                 return Ok(None);
             }
             let any = AnyLayer::Disk(name.clone());
-            let found = self.shared.find_all(&any, segments)?;
+            let found = self.shared.find_all(&any, segments, Behind::default())?;
             // What lies before `from` is a take-over's source's; from there on
             // a segment written by another worker means this copy is not the
             // last of the layer (one that came back after a give-up, as a
@@ -2840,9 +2887,9 @@ impl Engine {
         else {
             return Ok(false);
         };
-        let found = self
-            .shared
-            .find_all(&AnyLayer::Disk(live.clone()), segments)?;
+        let found =
+            self.shared
+                .find_all(&AnyLayer::Disk(live.clone()), segments, Behind::default())?;
         let here = self.shared.pools.node.as_str();
         let first = u32::try_from(from / self.shared.segment).unwrap_or(u32::MAX);
         Ok(found
@@ -2893,7 +2940,7 @@ impl Engine {
         // Only who wrote its map is read: a checkpoint slot with two places
         // is its writer's to settle as it opens the layer, not refused here.
         let any = AnyLayer::Disk(name.clone());
-        let found = self.shared.find_all(&any, segments)?;
+        let found = self.shared.find_all(&any, segments, Behind::default())?;
         found.refuse_overwritten(&any)?;
         let here = self.shared.pools.node.as_str();
         Ok(!found.map_writers.is_empty()

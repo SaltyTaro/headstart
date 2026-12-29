@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -5,7 +6,10 @@ use bytes::Bytes;
 
 /// How long a wait for a piece lasts before what was lent is looked at again
 /// and the caller may see whether it is to stop.
-const LOOK_AGAIN: Duration = Duration::from_millis(10);
+pub const LOOK_AGAIN: Duration = Duration::from_millis(10);
+
+/// How many pieces may be made past the most for what a machine waits on.
+pub const AHEAD: usize = 32;
 
 /// The pieces the engine moves memory in: at most `most` buffers of `size`
 /// bytes, made when first needed and reused after. Taking one when none is
@@ -24,6 +28,33 @@ struct Held {
     made: usize,
     out: usize,
     most_out: usize,
+    /// How many wait in [`Pieces::take`].
+    waiting: usize,
+    /// Those that take many at once without waiting, by their numbers.
+    many: BTreeMap<u64, Many>,
+    next: u64,
+}
+
+/// One that takes many pieces at once, as it last asked.
+#[derive(Default)]
+struct Many {
+    holds: usize,
+    /// It asked for more than there were.
+    lacks: bool,
+}
+
+impl Held {
+    /// How many pieces one of those that need them has, when all lack some.
+    fn share(&self, most: usize) -> usize {
+        most / (self.many.len() + self.waiting).max(1)
+    }
+
+    /// Whether another lacks pieces that has less than its share.
+    fn others_lack(&self, but: u64, most: usize) -> bool {
+        let share = self.share(most);
+        let mut others = self.many.iter().filter(|(other, _)| **other != but);
+        self.waiting > 0 || others.any(|(_, many)| many.lacks && many.holds < share)
+    }
 }
 
 impl Pieces {
@@ -35,6 +66,11 @@ impl Pieces {
             held: Mutex::default(),
             returned: Condvar::new(),
         }
+    }
+
+    /// How many pieces there may be.
+    pub fn most(&self) -> usize {
+        self.most
     }
 
     fn held(&self) -> MutexGuard<'_, Held> {
@@ -64,20 +100,38 @@ impl Pieces {
             if stopped() {
                 return None;
             }
+            held.waiting += 1;
             held = self
                 .returned
                 .wait_timeout(held, LOOK_AGAIN)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
+            held.waiting -= 1;
         }
     }
 
-    /// Takes `piece` back for the next taker.
+    /// One that takes many pieces at once and waits for none ([`Taker`]).
+    pub fn taker(&self) -> Taker<'_> {
+        let mut held = self.held();
+        held.next += 1;
+        let number = held.next;
+        held.many.insert(number, Many::default());
+        Taker {
+            pieces: self,
+            number,
+        }
+    }
+
+    /// Takes `piece` back for the next taker; one made past the most is let
+    /// go of.
     pub fn give(&self, mut piece: Vec<u8>) {
         piece.resize(self.size, 0);
         let mut held = self.held();
         held.out -= 1;
-        held.free.push(piece);
+        match held.made > self.most {
+            true => held.made -= 1,
+            false => held.free.push(piece),
+        }
         drop(held);
         self.returned.notify_one();
     }
@@ -115,6 +169,86 @@ impl Pieces {
     }
 }
 
+/// One that takes many pieces at once, as a layer brought from a bucket does,
+/// and has other things to hear of than a piece that comes back: it looks, and
+/// looks again later. All that take so, and all that wait for a piece, have an
+/// equal share while they lack any: who looks more often has no more.
+pub struct Taker<'a> {
+    pieces: &'a Pieces,
+    number: u64,
+}
+
+impl Taker<'_> {
+    /// A piece as long as each of `lens`, with no wait: all of them, or none
+    /// when fewer are free and no more may be made, or when they are another's
+    /// share. Whoever needs several and waited for them one at a time would
+    /// keep from others what they wait for. It `holds` so many now.
+    pub fn try_take(&self, holds: usize, lens: &[usize]) -> Option<Vec<Vec<u8>>> {
+        let pieces = self.pieces;
+        let mut held = pieces.held();
+        // One that holds none has what it needs at once, though that be more
+        // than its share: two that waited for each other's would never end.
+        let share = held.share(pieces.most).max(lens.len());
+        let past_share = holds + lens.len() > share;
+        if past_share && held.others_lack(self.number, pieces.most) {
+            self.asked(&mut held, holds, true);
+            return None;
+        }
+        self.take_of(held, holds, lens, pieces.most)
+    }
+
+    /// As [`Self::try_take`], for what a machine waits on: up to [`AHEAD`]
+    /// pieces past the most may be made for it, so that it does not wait for
+    /// those of work nobody waits on to come back.
+    pub fn try_take_ahead(&self, holds: usize, lens: &[usize]) -> Option<Vec<Vec<u8>>> {
+        let held = self.pieces.held();
+        self.take_of(held, holds, lens, self.pieces.most + AHEAD)
+    }
+
+    fn asked(&self, held: &mut Held, holds: usize, lacks: bool) {
+        if let Some(many) = held.many.get_mut(&self.number) {
+            *many = Many { holds, lacks };
+        }
+    }
+
+    fn take_of(
+        &self,
+        mut held: MutexGuard<'_, Held>,
+        holds: usize,
+        lens: &[usize],
+        most: usize,
+    ) -> Option<Vec<Vec<u8>>> {
+        reclaim(&mut held);
+        if held.free.len() + most.saturating_sub(held.made) < lens.len() {
+            self.asked(&mut held, holds, true);
+            return None;
+        }
+        self.asked(&mut held, holds + lens.len(), false);
+        let from = held.free.len().saturating_sub(lens.len());
+        let mut taken = held.free.split_off(from);
+        held.made += lens.len() - taken.len();
+        held.out += lens.len();
+        held.most_out = held.most_out.max(held.out);
+        drop(held);
+        // Made with nobody waiting for the lock: it takes a while.
+        taken.resize_with(lens.len(), Vec::new);
+        for (piece, len) in taken.iter_mut().zip(lens) {
+            assert!(*len <= self.pieces.size, "past a piece's size");
+            match piece.capacity() {
+                0 => *piece = vec![0; *len],
+                _ => piece.resize(*len, 0),
+            }
+        }
+        Some(taken)
+    }
+}
+
+impl Drop for Taker<'_> {
+    fn drop(&mut self) {
+        self.pieces.held().many.remove(&self.number);
+    }
+}
+
 fn reclaim(held: &mut Held) {
     let lent = std::mem::take(&mut held.lent);
     for piece in lent {
@@ -134,6 +268,146 @@ mod tests {
     use super::*;
 
     const SIZE: usize = 4096;
+
+    #[test]
+    fn what_a_machine_waits_on_takes_past_the_most_and_what_is_made_for_it_goes() {
+        let pieces = Pieces::new(2, SIZE);
+        let taker = pieces.taker();
+        let all = |take: &dyn Fn() -> Option<Vec<Vec<u8>>>| -> Vec<Vec<u8>> {
+            std::iter::from_fn(take).flatten().collect()
+        };
+        let taken = all(&|| taker.try_take(0, &[SIZE]));
+        assert_eq!(taken.len(), 2, "no wait, and none past the most");
+        let ahead = all(&|| taker.try_take_ahead(2, &[7]));
+        assert_eq!(ahead.len(), AHEAD);
+        assert!(ahead.iter().all(|piece| piece.len() == 7));
+        assert!(taker.try_take_ahead(2 + AHEAD, &[7]).is_none());
+        for piece in taken.into_iter().chain(ahead) {
+            pieces.give(piece);
+        }
+        assert_eq!(
+            pieces.counts().0,
+            2,
+            "what was made past the most is let go"
+        );
+        assert!(taker.try_take(0, &[SIZE]).is_some());
+    }
+
+    /// One that has all the pieces, and takes each again as soon as it comes
+    /// back, beside one that begins later and looks once in a while.
+    #[test]
+    fn those_that_take_many_at_once_come_to_have_as_many_each() {
+        let pieces = Pieces::new(12, SIZE);
+        let (first, second) = (pieces.taker(), pieces.taker());
+        let mut has: [Vec<Vec<u8>>; 3] = Default::default();
+        let takes = |taker: &Taker<'_>, has: &mut Vec<Vec<u8>>| {
+            while let Some(taken) = taker.try_take(has.len(), &[SIZE]) {
+                has.extend(taken);
+            }
+        };
+        takes(&first, &mut has[0]);
+        assert_eq!(has[0].len(), 12, "nobody else needs any");
+        takes(&second, &mut has[1]);
+        assert!(has[1].is_empty(), "there are none left");
+        for turn in 0..60 {
+            if let Some(piece) = has[0].pop() {
+                pieces.give(piece);
+            }
+            takes(&first, &mut has[0]);
+            if turn % 5 == 4 {
+                takes(&second, &mut has[1]);
+            }
+        }
+        assert_eq!([has[0].len(), has[1].len()], [6, 6]);
+        // A third that needs few has them; what it leaves is the others'.
+        let third = pieces.taker();
+        assert!(third.try_take(0, &[SIZE, SIZE]).is_none());
+        for turn in 0..60 {
+            let from = &mut has[turn % 2];
+            pieces.give(from.pop().expect("it has some"));
+            if has[2].is_empty()
+                && let Some(taken) = third.try_take(0, &[SIZE, SIZE])
+            {
+                has[2].extend(taken);
+            }
+            let (one, taker) = match turn % 2 {
+                0 => (0, &first),
+                _ => (1, &second),
+            };
+            takes(taker, &mut has[one]);
+        }
+        assert_eq!(has[2].len(), 2);
+        assert_eq!(has[0].len() + has[1].len(), 10, "none is left unused");
+        drop(third);
+        for piece in has.into_iter().flatten() {
+            pieces.give(piece);
+        }
+        drop(second);
+        let mut alone = Vec::new();
+        takes(&first, &mut alone);
+        assert_eq!(alone.len(), 12, "those that are gone have no share");
+    }
+
+    /// Who waits for one piece gets one, though another takes whatever comes
+    /// back at once.
+    #[test]
+    fn one_that_waits_for_a_piece_gets_one_beside_one_that_takes_many() {
+        let pieces = Pieces::new(4, SIZE);
+        let taker = pieces.taker();
+        let mut has: Vec<Vec<u8>> = Vec::new();
+        while let Some(taken) = taker.try_take(has.len(), &[SIZE]) {
+            has.extend(taken);
+        }
+        assert_eq!(has.len(), 4);
+        thread::scope(|scope| {
+            let waits = scope.spawn(|| pieces.take(SIZE, &|| false));
+            let until = std::time::Instant::now() + Duration::from_secs(20);
+            while !waits.is_finished() {
+                assert!(std::time::Instant::now() < until, "it gets none");
+                if let Some(piece) = has.pop() {
+                    pieces.give(piece);
+                }
+                while let Some(taken) = taker.try_take(has.len(), &[SIZE]) {
+                    has.extend(taken);
+                }
+            }
+            assert!(waits.join().expect("no panic").is_some());
+        });
+    }
+
+    /// Several that each need more pieces at once than their share is, and
+    /// were refused while there were none: they have them one after another.
+    #[test]
+    fn those_that_need_more_at_once_than_their_share_do_not_wait_for_each_other() {
+        let pieces = Pieces::new(3, SIZE);
+        let takers = [pieces.taker(), pieces.taker(), pieces.taker()];
+        let all: Vec<_> = (0..3).map(|_| pieces.take(SIZE, &|| false)).collect();
+        for taker in &takers {
+            assert!(taker.try_take(0, &[SIZE, SIZE]).is_none(), "none is left");
+        }
+        all.into_iter()
+            .flatten()
+            .for_each(|piece| pieces.give(piece));
+        for taker in takers {
+            let taken = taker.try_take(0, &[SIZE, SIZE]).expect("there are two");
+            taken.into_iter().for_each(|piece| pieces.give(piece));
+        }
+    }
+
+    #[test]
+    fn several_pieces_are_taken_at_once_or_none_is() {
+        let pieces = Pieces::new(3, SIZE);
+        let taker = pieces.taker();
+        let one = pieces.take(SIZE, &|| false).expect("a piece");
+        assert!(taker.try_take(0, &[1, 2, 3]).is_none(), "one is out");
+        assert_eq!(pieces.counts(), (1, 1), "and none was kept or made for it");
+        pieces.give(one);
+        let taken = taker.try_take(0, &[1, 2, 3]).expect("all three");
+        let lens: Vec<usize> = taken.iter().map(Vec::len).collect();
+        assert_eq!(lens, [1, 2, 3]);
+        assert!(taker.try_take(3, &[1]).is_none());
+        assert_eq!(pieces.counts(), (3, 3));
+    }
 
     #[test]
     fn far_more_pieces_than_the_pool_holds_are_moved_and_none_is_made_past_it() {

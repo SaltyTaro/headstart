@@ -23,6 +23,9 @@ pub enum Source {
     Capture,
     /// A block of the machine cannot be had back from the storage server.
     Lost,
+    /// The machine runs, and part of its memory cannot be had from the pool
+    /// for now: what of it needs that part waits, and it is asked for again.
+    Memory,
     /// A device the machine set up so that it cannot run waits for the
     /// machine to reset it; the machine runs on without it.
     Reset,

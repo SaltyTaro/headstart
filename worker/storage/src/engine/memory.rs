@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::mem::DropGuard;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use virtax_host_module::Pages;
+use virtax_pool::Class;
 
 use super::cluster::{AnyLayer, Asking, MemoryLayerName, PoolName, Segment, Told};
 use super::engine::{Engine, InUse};
@@ -14,14 +15,22 @@ use super::format::{
     BLOCK, BLOCK_U64, MemoryHeader, MemoryIndex, PIECE, Saving, SavingPlace, SegmentKind, data_crc,
     tag,
 };
+use super::gathered;
+use super::pace::{Left, Pace, Share};
+use super::pieces::{LOOK_AGAIN, Pieces, Taker};
 use super::pin::Said;
-use super::place::{PoolPlace, Stream, flush_all};
-use super::pool::{FilePool, PoolIo};
+use super::place::{Behind, PoolPlace, Stream, flush_all};
+use super::pool::{FilePool, PoolFailure, PoolIo};
+use super::shared::Shared;
 use super::store::escaped;
+use super::turns::{Turn, Turns};
 use super::{EngineError, PageSink, PageSource};
 
 const IN_FLIGHT: usize = 16;
 const BRING_IN_FLIGHT: u64 = 1024;
+/// How long the module is waited on for what machines ask for, before the
+/// bring is looked at: whether it goes on.
+const WANTED_WITHIN: Duration = Duration::from_millis(100);
 /// Writers handing a brought layer in to the host module: the module lays
 /// each write's pages in one pass, and its rate grows up to eight of them.
 const BRING_WRITERS: usize = 8;
@@ -46,10 +55,60 @@ fn ms(spent: Duration) -> u64 {
     u64::try_from(spent.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// A piece while its parts come, one from each segment it lies in: most lie
+/// in one.
 struct Gathering {
-    data: Vec<u8>,
-    missing: usize,
+    parts: Vec<Option<Vec<u8>>>,
     failed: bool,
+}
+
+impl Gathering {
+    fn of(parts: usize) -> Self {
+        Self {
+            parts: vec![None; parts],
+            failed: false,
+        }
+    }
+
+    /// The `nth` part came, or did not. Says what becomes of the piece, once:
+    /// it is whole with its last part, and lost with the first that fails.
+    /// The buffers it has no more use for go back to `pieces`.
+    fn came(
+        &mut self,
+        nth: usize,
+        read: Result<Vec<u8>, PoolFailure>,
+        pieces: &Pieces,
+    ) -> Option<Result<Vec<u8>, EngineError>> {
+        match read {
+            Ok(part) if self.failed => {
+                pieces.give(part);
+                None
+            }
+            Ok(part) => {
+                self.parts[nth] = Some(part);
+                if self.parts.iter().any(Option::is_none) {
+                    return None;
+                }
+                let mut parts = self.parts.drain(..).flatten();
+                let mut whole = parts.next().unwrap_or_default();
+                for part in parts {
+                    whole.extend_from_slice(&part);
+                    pieces.give(part);
+                }
+                Some(Ok(whole))
+            }
+            Err(failure) => {
+                pieces.lost();
+                if std::mem::replace(&mut self.failed, true) {
+                    return None;
+                }
+                for part in self.parts.drain(..).flatten() {
+                    pieces.give(part);
+                }
+                Some(Err(failure.into()))
+            }
+        }
+    }
 }
 const FLUSH_EVERY: u64 = 64 << 20;
 const SAVING_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
@@ -91,11 +150,52 @@ enum InThePool {
     Begun(BTreeMap<u32, PoolPlace>, Vec<PoolPlace>),
 }
 const MAX_INDEX: u64 = 1 << 30;
+/// How much of a layer is read at once for its index, which is seldom longer:
+/// a pool far away takes as long for a block of it.
+const INDEX_AT_ONCE: u64 = 256 << 10;
 
 struct Runs {
     pages: Vec<Pages>,
     starts: Vec<u64>,
     total: u64,
+}
+
+/// The runs of a layer by where their pages lie, each with where its data
+/// starts: another order than that of the data where pages were gathered
+/// ahead of the others ([`gathered`]).
+struct ByPlace(Vec<(Pages, u64)>);
+
+impl ByPlace {
+    fn of(runs: &Runs) -> Self {
+        let starts = runs.starts.iter().copied();
+        let mut runs: Vec<(Pages, u64)> = runs.pages.iter().cloned().zip(starts).collect();
+        runs.sort_unstable_by_key(|(run, _)| run.from.0);
+        Self(runs)
+    }
+
+    fn pages(&self) -> Vec<Pages> {
+        self.0.iter().map(|(run, _)| *run).collect()
+    }
+
+    /// The pieces that hold the pages of `asked`, each once.
+    fn pieces_of(&self, asked: &Pages) -> Vec<u64> {
+        let end = asked.from.0 + asked.size.0;
+        let first = self
+            .0
+            .partition_point(|(run, _)| run.from.0 + run.size.0 <= asked.from.0);
+        let mut pieces = Vec::new();
+        for (run, start) in &self.0[first..] {
+            if run.from.0 >= end {
+                break;
+            }
+            let from = start + asked.from.0.saturating_sub(run.from.0);
+            let to = start + run.size.0.min(end - run.from.0);
+            pieces.extend(from / PIECE..=(to - 1) / PIECE);
+        }
+        pieces.sort_unstable();
+        pieces.dedup();
+        pieces
+    }
 }
 
 impl Runs {
@@ -142,6 +242,150 @@ impl Runs {
     fn piece_len(&self, piece: u64) -> u64 {
         PIECE.min(self.total - piece * PIECE)
     }
+
+    /// The pieces all of whose pages are among `held`, runs in order and
+    /// apart, each as long as it can be.
+    fn pieces_held(&self, held: &[Pages]) -> Vec<u64> {
+        let is_held = |from: u64, len: u64| {
+            let after = held.partition_point(|run| run.from.0 <= from);
+            held[..after]
+                .last()
+                .is_some_and(|run| from + len <= run.from.0 + run.size.0)
+        };
+        if held.is_empty() {
+            return Vec::new();
+        }
+        (0..self.total.div_ceil(PIECE))
+            .filter(|piece| {
+                self.parts(piece * PIECE, self.piece_len(*piece))
+                    .iter()
+                    .all(|(from, _, len)| is_held(*from, *len as u64))
+            })
+            .collect()
+    }
+}
+
+/// How long machines waited for pieces of a layer while it was brought.
+#[derive(Default)]
+struct Waits {
+    pieces: u64,
+    all: Duration,
+    longest: Duration,
+}
+
+impl Waits {
+    fn add(&mut self, waited: Duration) {
+        self.pieces += 1;
+        self.all += waited;
+        self.longest = self.longest.max(waited);
+    }
+}
+
+/// How many times one piece is asked for in all, before it is lost.
+const MOST_ASKED: u8 = 3;
+
+/// Of the pieces on their way that a machine needs, one in so many may be
+/// asked for again before anyone waits for it, and two at least: where more
+/// of them are late it is the pool that is slow, not they, and asking for all
+/// of them again would leave it with three times as much to do.
+const AGAIN_AT_ONCE: usize = 8;
+
+/// A piece asked of the pool, until every answer to that came.
+struct OnItsWay {
+    since: Instant,
+    /// When it was asked for last.
+    asked_at: Instant,
+    /// Since when a machine waits for it, if one does.
+    waited_for: Option<Instant>,
+    /// A machine most likely needs it soon.
+    needed: bool,
+    /// Asked for as work nobody waits on alone, which others go ahead of.
+    behind: bool,
+    /// How many answers are still to come, and how often it was asked for.
+    asked: u8,
+    times: u8,
+    /// It is in the layer.
+    here: bool,
+}
+
+impl OnItsWay {
+    /// Whether a machine lacks it, and needs it at once.
+    fn is_needed(&self) -> bool {
+        !self.here && (self.needed || self.waited_for.is_some())
+    }
+
+    /// Whether a machine lacks it that waits for it, or most likely will: one
+    /// that only lies near such a piece is not worth asking for twice.
+    fn is_missed(&self) -> bool {
+        self.is_needed() && (self.waited_for.is_some() || !self.behind)
+    }
+
+    /// It was asked for once more, ahead of what nobody waits on.
+    fn is_asked_again(&mut self, now: Instant) {
+        self.asked += 1;
+        self.times += 1;
+        self.asked_at = now;
+        self.behind = false;
+    }
+}
+
+/// A bring as it begins: when, the pace of where it comes from, and its part
+/// of that, if a machine is to start over the layer before all of it is here.
+struct Begun<'a> {
+    at: Instant,
+    pace: &'a Pace,
+    share: Option<Share<'a>>,
+}
+
+/// What the reading of a layer hears of as it goes on.
+enum Heard {
+    /// A segment of the layer is there, by its ordinal; with the first bytes
+    /// of the layer, where they were read with the segment's header.
+    Found(u32, PoolPlace, Vec<u8>),
+    /// All of its segments were looked for.
+    FoundAll(Result<(), EngineError>),
+    /// A piece asked of the pool is in the layer, or failed.
+    Landed(u64, Result<(), EngineError>),
+    /// Machines that run over the layer already wait for pages of these.
+    Wanted(Vec<Pages>),
+    /// The host module has let go of the layer: nobody needs it any more.
+    Gone(std::io::Error),
+}
+
+/// A layer of memory that is to be brought: its index, and where its segments
+/// are.
+struct Located {
+    header: MemoryHeader,
+    index: MemoryIndex,
+    places: BTreeMap<u32, PoolPlace>,
+    /// Whether all of its segments were looked for: else those still found
+    /// are heard of.
+    all: bool,
+}
+
+/// Whether it is a piece that did not come from the pool as it was saved,
+/// while others may.
+fn is_the_pools(error: &EngineError) -> bool {
+    matches!(error, EngineError::Pool(_) | EngineError::Corrupt(..))
+}
+
+/// What handing in to the module refused: a layer forgotten meanwhile is
+/// said as that.
+fn not_handed(layer: &MemoryLayerName, what: String, source: std::io::Error) -> EngineError {
+    match source.raw_os_error() {
+        Some(libc::ESTALE) => EngineError::Forgotten(layer.clone()),
+        _ => EngineError::Io { what, source },
+    }
+}
+
+/// Whether machines ask for nothing more of a layer that says so: it is
+/// whole or forgotten, or its module does not say what is asked for.
+fn nothing_more_is_wanted(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::Unsupported
+        || matches!(
+            error.raw_os_error(),
+            Some(libc::ESTALE | libc::EPERM | libc::ENOTTY | libc::EINVAL)
+        )
 }
 
 fn check_pages(layer: &MemoryLayerName, pages: &[Pages]) -> Result<(), EngineError> {
@@ -261,6 +505,15 @@ impl Engine {
             })
     }
 
+    /// How many pages lie together in what is gathered ([`gathered`]) as a
+    /// layer is saved into this engine's pools.
+    pub fn gathered_block(&self) -> u64 {
+        match self.shared.pools.are_far() {
+            true => gathered::BLOCK_FAR,
+            false => 1,
+        }
+    }
+
     /// Saves `layer` into the pool once: a layer that is whole there already
     /// is not written again, and orders to save a layer that is being saved
     /// get that save's answer.
@@ -354,6 +607,17 @@ impl Engine {
         })
     }
 
+    fn stream(&self) -> Stream {
+        Stream {
+            segment: self.shared.segment,
+        }
+    }
+
+    /// How much of a layer's first segment is read at once for its index.
+    fn index_at_once(&self) -> usize {
+        INDEX_AT_ONCE.min(self.stream().room()) as usize
+    }
+
     /// The index of `layer` in the pool, once it and every segment its data
     /// lies in are there.
     fn whole_index(
@@ -361,39 +625,138 @@ impl Engine {
         layer: &MemoryLayerName,
         places: &BTreeMap<u32, PoolPlace>,
     ) -> Result<(MemoryHeader, MemoryIndex), EngineError> {
-        let any = AnyLayer::Memory(layer.clone());
-        let layout = Stream {
-            segment: self.shared.segment,
-        };
-        let not_whole = || EngineError::NotWhole(any.clone());
+        let begins = self.begins(layer, places)?;
+        let header = Self::memory_header(layer, &begins)?;
+        let index = self.index_of(layer, &header, places, begins)?;
+        match self.lacks_a_segment(&header, &index, places) {
+            true => Err(EngineError::NotWhole(AnyLayer::Memory(layer.clone()))),
+            false => Ok((header, index)),
+        }
+    }
+
+    /// The first bytes of `layer` in the pool, its index most often whole
+    /// among them.
+    fn begins(
+        &self,
+        layer: &MemoryLayerName,
+        places: &BTreeMap<u32, PoolPlace>,
+    ) -> Result<Vec<u8>, EngineError> {
         if !places.contains_key(&0) {
+            return Err(EngineError::NotWhole(AnyLayer::Memory(layer.clone())));
+        }
+        let mut begins = vec![0; self.index_at_once()];
+        if let Err(error) = self.stream().read(places, 0, &mut begins) {
+            // What lies past a short layer may not read where that does.
+            tracing::warn!(%layer, %error, "a layer of memory does not read with what lies behind it: its header is read alone");
+            begins.truncate(BLOCK);
+            self.stream().read(places, 0, &mut begins)?;
+        }
+        Ok(begins)
+    }
+
+    /// The header of `layer`, which begins with `begins`.
+    fn memory_header(layer: &MemoryLayerName, begins: &[u8]) -> Result<MemoryHeader, EngineError> {
+        let head = begins.get(..BLOCK).unwrap_or_default();
+        MemoryIndex::decode_header(head)
+            .ok()
+            .filter(|header| header.tag == tag(layer.as_str()))
+            .filter(|header| {
+                header.index_bytes() + BLOCK_U64 <= header.data_at && header.data_at <= MAX_INDEX
+            })
+            .ok_or_else(|| EngineError::NotWhole(AnyLayer::Memory(layer.clone())))
+    }
+
+    /// The index of `layer`, which begins with `begins`: what of it lies past
+    /// them is read from `places`. One that the pool does not give now may be
+    /// whole there all the same.
+    fn index_of(
+        &self,
+        layer: &MemoryLayerName,
+        header: &MemoryHeader,
+        places: &BTreeMap<u32, PoolPlace>,
+        mut begins: Vec<u8>,
+    ) -> Result<MemoryIndex, EngineError> {
+        let not_whole = || EngineError::NotWhole(AnyLayer::Memory(layer.clone()));
+        let read = begins.len();
+        begins.resize(header.data_at as usize, 0);
+        if let Some(rest) = begins.get_mut(read..).filter(|rest| !rest.is_empty()) {
+            self.stream()
+                .read(places, read as u64, rest)
+                .map_err(|error| match error {
+                    EngineError::Pool(_) => error,
+                    _ => not_whole(),
+                })?;
+        }
+        MemoryIndex::decode(header, &begins[BLOCK..]).map_err(|_| not_whole())
+    }
+
+    /// Whether a segment that a layer's data lies in is not among `places`.
+    fn lacks_a_segment(
+        &self,
+        header: &MemoryHeader,
+        index: &MemoryIndex,
+        places: &BTreeMap<u32, PoolPlace>,
+    ) -> bool {
+        let total: u64 = index.pages.iter().map(|run| run.size.0).sum();
+        let spans = self.stream().spans(header.data_at, total);
+        let last = spans.last().map(|span| span.0);
+        last.is_some_and(|last| (0..=last).any(|ordinal| !places.contains_key(&ordinal)))
+    }
+
+    /// `layer`, located by what is `heard` of its segments, of which the
+    /// cluster names `named`: as soon as those its index is in are found,
+    /// while the others are still looked for.
+    fn located(
+        &self,
+        layer: &MemoryLayerName,
+        named: usize,
+        heard: &mpsc::Receiver<Heard>,
+    ) -> Result<Located, EngineError> {
+        let not_whole = || EngineError::NotWhole(AnyLayer::Memory(layer.clone()));
+        let mut places = BTreeMap::new();
+        let mut begins = None;
+        let mut all = false;
+        while !all {
+            match heard.recv().map_err(|_| not_whole())? {
+                Heard::Found(ordinal, place, read) => {
+                    places.insert(ordinal, place);
+                    if ordinal != 0 {
+                        continue;
+                    }
+                    let read = match read.is_empty() {
+                        true => self.begins(layer, &places)?,
+                        false => read,
+                    };
+                    let within = Self::memory_header(layer, &read)?.data_at <= self.stream().room();
+                    begins = Some(read);
+                    if within {
+                        break;
+                    }
+                }
+                Heard::FoundAll(found) => {
+                    found?;
+                    all = true;
+                }
+                Heard::Landed(..) | Heard::Wanted(_) | Heard::Gone(_) => {}
+            }
+        }
+        let begins = begins.ok_or_else(not_whole)?;
+        let header = Self::memory_header(layer, &begins)?;
+        let index = self.index_of(layer, &header, &places, begins)?;
+        // A layer the cluster names too few places for lacks some whatever is
+        // found in them: no machine starts over it.
+        let total: u64 = index.pages.iter().map(|run| run.size.0).sum();
+        let needs = self.stream().segments_for(header.data_at + total);
+        let named = u32::try_from(named).unwrap_or(u32::MAX);
+        if named < needs || all && self.lacks_a_segment(&header, &index, &places) {
             return Err(not_whole());
         }
-        let mut head = vec![0; BLOCK];
-        layout.read(places, 0, &mut head)?;
-        let header = MemoryIndex::decode_header(&head).map_err(|_| not_whole())?;
-        if header.tag != tag(layer.as_str()) {
-            return Err(not_whole());
-        }
-        if header.index_bytes() + BLOCK_U64 > header.data_at || header.data_at > MAX_INDEX {
-            return Err(not_whole());
-        }
-        let mut body = vec![0; (header.data_at - BLOCK_U64) as usize];
-        layout
-            .read(places, BLOCK_U64, &mut body)
-            .map_err(|_| not_whole())?;
-        let index = MemoryIndex::decode(&header, &body).map_err(|_| not_whole())?;
-        let total = Runs::new(index.pages.clone()).total;
-        let last = layout
-            .spans(header.data_at, total)
-            .last()
-            .map(|span| span.0);
-        if let Some(last) = last
-            && (0..=last).any(|ordinal| !places.contains_key(&ordinal))
-        {
-            return Err(not_whole());
-        }
-        Ok((header, index))
+        Ok(Located {
+            header,
+            index,
+            places,
+            all,
+        })
     }
 
     /// One try of a save. Whatever way it ends, every write it issued has
@@ -419,7 +782,8 @@ impl Engine {
         };
         let any = AnyLayer::Memory(layer.clone());
         let resumed = self.saving(layer, sum);
-        let knows_all = resumed.is_none() && begun.is_empty();
+        let anew = resumed.is_none();
+        let knows_all = anew && begun.is_empty();
         let (mut done, mut places) = resumed.unwrap_or_else(|| (0, begun.clone()));
         done = done.min(runs.total) / PIECE * PIECE;
         for ordinal in 0..layout.segments_for(data_at + runs.total) {
@@ -457,6 +821,11 @@ impl Engine {
                 vacant.insert(place);
                 self.save_saving(layer, sum, done, &places)?;
             }
+        }
+        // What was saved in another order is written over from here on: the
+        // record of that must not be gone on from again.
+        if anew {
+            self.save_saving(layer, sum, 0, &places)?;
         }
         let pieces = runs.total.div_ceil(PIECE);
         let mut crcs = vec![0u32; pieces as usize];
@@ -642,15 +1011,15 @@ impl Engine {
         let _bringing = self.working_on(layer, InUse::Brought)?;
         let started = Instant::now();
         if let Some((places, (header, index))) = self.local_memory(layer) {
-            match self.bring_from(
-                layer,
-                sink,
-                &places,
+            let located = Located {
                 header,
                 index,
-                "this worker's disk",
-                started,
-            ) {
+                places,
+                all: true,
+            };
+            let told = mpsc::channel();
+            let begun = self.begun(self.shared.pace(None), sink, started);
+            match self.bring_from(layer, sink, located, told, "this worker's disk", begun) {
                 Ok(()) => return Ok(()),
                 // What the copy reads wrong, the pool may read right: a wake
                 // the pool can serve never fails for the copy. What the
@@ -666,49 +1035,163 @@ impl Engine {
                 Err(error) => return Err(error),
             }
         }
-        let any = AnyLayer::Memory(layer.clone());
         let segments = self.shared.cluster.layer(layer)?;
-        let places = self.shared.find(&any, &segments)?.memory;
-        let (header, index) = self.whole_index(layer, &places)?;
-        self.bring_from(layer, sink, &places, header, index, "the pool", started)
+        let pool = segments.first().map(|segment| &segment.on);
+        let begun = self.begun(self.shared.pace(pool), sink, started);
+        let (says, heard) = mpsc::channel();
+        let segments = &segments;
+        // Its index, and what machines wait for, go ahead of where the rest of
+        // it lies.
+        let behind = Behind {
+            bytes: self.index_at_once(),
+            others_later: sink.ahead(),
+        };
+        thread::scope(|scope| {
+            let finds = says.clone();
+            scope.spawn(move || {
+                // Heard of however this ends: the bring waits for it.
+                let panicked = DropGuard::new(finds.clone(), |finds| {
+                    let _ = finds.send(Heard::FoundAll(Err(EngineError::Invalid(
+                        "looking for its segments broke off".to_owned(),
+                    ))));
+                });
+                let found = self.shared.find_saying(
+                    &AnyLayer::Memory(layer.clone()),
+                    segments,
+                    behind,
+                    &mut |header, place, behind| {
+                        if header.kind == SegmentKind::Memory {
+                            let begins = match header.ordinal {
+                                0 => behind.to_vec(),
+                                _ => Vec::new(),
+                            };
+                            let _ = finds.send(Heard::Found(header.ordinal, place.clone(), begins));
+                        }
+                    },
+                );
+                DropGuard::dismiss(panicked);
+                let _ = finds.send(Heard::FoundAll(found.map(|_| ())));
+            });
+            let any = AnyLayer::Memory(layer.clone());
+            let named = segments
+                .iter()
+                .filter(|segment| segment.layer() == Some(&any));
+            let located = self.located(layer, named.count(), &heard)?;
+            self.bring_from(layer, sink, located, (says, heard), "the pool", begun)
+        })
     }
 
-    /// Brings `layer`, read from `places` with its `header` and `index`, into
-    /// `sink`: from the pool, or from the copy a pin keeps here.
-    #[allow(clippy::too_many_arguments)]
+    /// Everything else that is brought leaves room for the index of a layer a
+    /// machine is to start over, from here on until that is read.
+    fn begun<'a>(&self, pace: &'a Pace, sink: &dyn PageSink, at: Instant) -> Begun<'a> {
+        let unsaid = || pace.share(sink.layers_over(), Left::Unsaid, at);
+        Begun {
+            at,
+            pace,
+            share: sink.ahead().then(unsaid),
+        }
+    }
+
+    /// Brings `layer`, as it is `located`, into `sink`: from the pool, or
+    /// from the copy a pin keeps here. What more is found of its segments is
+    /// heard of in `told`.
+    ///
+    /// The sink is told every page of the layer first. If it takes that, a
+    /// machine may run over the layer from then on, and the pieces its faults
+    /// wait for are read ahead of the rest, which goes on beside them. What
+    /// fails to come then holds up no more than who needs it: everything else
+    /// comes, and only then has the bring failed.
     fn bring_from(
         &self,
         layer: &MemoryLayerName,
         sink: &dyn PageSink,
-        places: &BTreeMap<u32, PoolPlace>,
-        header: MemoryHeader,
-        index: MemoryIndex,
+        located: Located,
+        told: (mpsc::Sender<Heard>, mpsc::Receiver<Heard>),
         from: &str,
-        started: Instant,
+        begun: Begun<'_>,
     ) -> Result<(), EngineError> {
+        let Begun {
+            at: started,
+            pace,
+            share,
+        } = begun;
         let any = AnyLayer::Memory(layer.clone());
-        let layout = Stream {
-            segment: self.shared.segment,
-        };
-        let runs = Runs::new(index.pages);
+        let Located {
+            header,
+            index,
+            places,
+            all: mut all_found,
+        } = located;
+        let lacks_a_segment =
+            |places: &BTreeMap<u32, PoolPlace>| self.lacks_a_segment(&header, &index, places);
+        let runs = Runs::new(index.pages.clone());
+        let by_place = ByPlace::of(&runs);
         let pieces = runs.total.div_ceil(PIECE);
-        let crcs = &index.crcs;
-        let runs = &runs;
-        let any = &any;
-        let shared = &self.shared;
-        let stopped = || shared.is_stopped();
-        let (arrived, pending) = mpsc::channel::<(u64, Result<Vec<u8>, EngineError>)>();
+        let mut turns = Turns::new(pieces);
+        let telling =
+            |source| not_handed(layer, format!("telling what is to come of {any}"), source);
+        let ahead = sink.expect(&by_place.pages()).map_err(telling)?;
+        let told_ms = ms(started.elapsed());
+        let mut had = 0u64;
+        if ahead {
+            for piece in runs.pieces_held(&sink.held().map_err(telling)?) {
+                turns.begin(piece);
+                had += runs.piece_len(piece);
+            }
+        }
+        if ahead && sink.layers_over() == 0 {
+            for piece in 0..gathered::front(&runs.pages).div_ceil(PIECE) {
+                turns.expect(piece);
+            }
+        }
+        let left = |turns: &mut Turns| match turns.next() {
+            Some(turn) if turn.is_needed() => Left::Needed,
+            Some(_) => Left::Rest,
+            None => Left::Nothing,
+        };
+        // What a machine comes to wait for is behind what is on its way.
+        let mut share = match ahead {
+            true => {
+                let now = Instant::now();
+                let mut share = share.unwrap_or_else(|| {
+                    let over = sink.layers_over();
+                    pace.share(over, Left::Unsaid, now)
+                });
+                share.has(left(&mut turns), 0, 0, now);
+                Some(share)
+            }
+            false => {
+                drop(share);
+                None
+            }
+        };
+        let (arrived, pending) = mpsc::channel::<Arrived>();
         let pending = Mutex::new(pending);
-        let (done, finished) = mpsc::channel::<Result<(), EngineError>>();
+        let taker = self.shared.pieces.taker();
+        let mut reading = Reading {
+            layout: self.stream(),
+            places,
+            data_at: header.data_at,
+            runs: &runs,
+            shared: &self.shared,
+            taker: &taker,
+            arrived,
+            put_off: BTreeMap::new(),
+        };
+        let crcs = &index.crcs;
+        let (runs, any, shared) = (&runs, &any, &self.shared);
+        let (said, heard) = told;
         let (pool, module, buffers) = (Spent::default(), Spent::default(), Spent::default());
-        let (pool, module, buffers) = (&pool, &module, &buffers);
-        // Set by the first write that fails: the other writers write
-        // nothing more, and the bring fails as soon as what was issued is in.
-        let given_up = std::sync::atomic::AtomicBool::new(false);
-        let given_up = &given_up;
-        let failure = thread::scope(|scope| {
+        let (pool, module) = (&pool, &module);
+        // Set once the bring has failed: nothing more is written, and it ends
+        // as soon as what was issued is in.
+        let given_up = &AtomicBool::new(false);
+        let over = &AtomicBool::new(false);
+        let mut waits = Waits::default();
+        let (mut likely, mut around, mut again) = (0u64, 0u64, 0u64);
+        let brought = thread::scope(|scope| {
             for _ in 0..BRING_WRITERS {
-                let done = done.clone();
+                let said = said.clone();
                 let pending = &pending;
                 scope.spawn(move || {
                     loop {
@@ -723,7 +1206,7 @@ impl Engine {
                         };
                         let handing = Instant::now();
                         let written = outcome.and_then(|data| {
-                            if given_up.load(std::sync::atomic::Ordering::Acquire) {
+                            if given_up.load(Ordering::Acquire) {
                                 shared.pieces.give(data);
                                 return Ok(());
                             }
@@ -732,11 +1215,11 @@ impl Engine {
                                     .into_iter()
                                     .try_for_each(|(from, offset, part)| {
                                         sink.write(from, &data[offset..offset + part]).map_err(
-                                            |source| EngineError::Io {
-                                                what: format!(
+                                            |source| {
+                                                let what = format!(
                                                     "handing in {part} bytes at {from} of {any}"
-                                                ),
-                                                source,
+                                                );
+                                                not_handed(layer, what, source)
                                             },
                                         )
                                     })
@@ -750,150 +1233,296 @@ impl Engine {
                             handed
                         });
                         module.since(handing);
-                        if written.is_err() {
-                            given_up.store(true, std::sync::atomic::Ordering::Release);
-                        }
-                        if done.send(written).is_err() {
+                        if said.send(Heard::Landed(piece, written)).is_err() {
                             return;
                         }
                     }
                 });
             }
-            drop(done);
-            let mut issued = 0u64;
-            let mut landed = 0u64;
-            let mut failure = None;
-            loop {
-                while failure.is_none() && issued < pieces && issued - landed < BRING_IN_FLIGHT {
-                    let piece = issued;
-                    let len = runs.piece_len(piece);
-                    let spans = layout.spans(header.data_at + piece * PIECE, len);
-                    if let [(ordinal, within, span)] = spans[..]
-                        && let Some(place) = places.get(&ordinal)
-                    {
-                        let waited = Instant::now();
-                        let taken = shared.pieces.take(span as usize, &stopped);
-                        buffers.since(waited);
-                        let Some(into) = taken else {
-                            failure = Some(EngineError::Stopped);
-                            break;
-                        };
-                        let (arrived, shared) = (arrived.clone(), Arc::clone(shared));
-                        place.pool.read_into_then(
-                            place.at + within,
-                            into,
-                            Box::new(move |read| {
-                                if read.is_err() {
-                                    shared.pieces.lost();
+            if ahead {
+                let said = said.clone();
+                scope.spawn(move || {
+                    // Let go at once by the layer's end, whole or forgotten.
+                    while !over.load(Ordering::Acquire) {
+                        match sink.wanted(WANTED_WITHIN) {
+                            Ok(asked) if asked.is_empty() => {}
+                            Ok(asked) => {
+                                if said.send(Heard::Wanted(asked)).is_err() {
+                                    return;
                                 }
-                                let _ = arrived.send((piece, read.map_err(EngineError::from)));
-                            }),
-                        );
-                        issued += 1;
-                        continue;
-                    }
-                    let waited = Instant::now();
-                    let taken = shared.pieces.take(len as usize, &stopped);
-                    buffers.since(waited);
-                    let Some(whole) = taken else {
-                        failure = Some(EngineError::Stopped);
-                        break;
-                    };
-                    let gathering = Arc::new(Mutex::new(Gathering {
-                        data: whole,
-                        missing: spans.len(),
-                        failed: false,
-                    }));
-                    let mut offset = 0usize;
-                    for (ordinal, within, span) in spans {
-                        let place = places.get(&ordinal).cloned();
-                        let arrived = arrived.clone();
-                        let gathering = Arc::clone(&gathering);
-                        let at = offset;
-                        let fail = |gathering: &Mutex<Gathering>, error: EngineError| {
-                            let mut held = gathering.lock().unwrap_or_else(PoisonError::into_inner);
-                            if held.failed {
+                            }
+                            Err(error) if nothing_more_is_wanted(&error) => {
+                                if error.raw_os_error() == Some(libc::ESTALE) {
+                                    let _ = said.send(Heard::Gone(error));
+                                }
                                 return;
                             }
-                            held.failed = true;
-                            shared.pieces.give(std::mem::take(&mut held.data));
-                            drop(held);
-                            let _ = arrived.send((piece, Err(error)));
-                        };
-                        let Some(place) = place else {
-                            fail(&gathering, EngineError::NotWhole(any.clone()));
-                            continue;
-                        };
-                        let Some(into) = shared.pieces.take(span as usize, &stopped) else {
-                            fail(&gathering, EngineError::Stopped);
-                            continue;
-                        };
-                        let shared = Arc::clone(shared);
-                        place.pool.read_into_then(
-                            place.at + within,
-                            into,
-                            Box::new(move |read| {
-                                let mut held =
-                                    gathering.lock().unwrap_or_else(PoisonError::into_inner);
-                                let outcome = match read {
-                                    Ok(data) if held.failed => {
-                                        shared.pieces.give(data);
-                                        return;
-                                    }
-                                    Ok(data) => {
-                                        held.data[at..at + data.len()].copy_from_slice(&data);
-                                        shared.pieces.give(data);
-                                        held.missing -= 1;
-                                        if held.missing > 0 {
-                                            return;
-                                        }
-                                        Ok(std::mem::take(&mut held.data))
-                                    }
-                                    Err(_) if held.failed => {
-                                        shared.pieces.lost();
-                                        return;
-                                    }
-                                    Err(failure) => {
-                                        shared.pieces.lost();
-                                        held.failed = true;
-                                        shared.pieces.give(std::mem::take(&mut held.data));
-                                        Err(failure.into())
-                                    }
-                                };
-                                drop(held);
-                                let _ = arrived.send((piece, outcome));
-                            }),
-                        );
-                        offset += span as usize;
+                            // A signal, say, or no memory for the moment: a
+                            // machine waits all the same.
+                            Err(error) => {
+                                tracing::debug!(%any, %error, "what machines wait for is asked again");
+                                thread::sleep(LOOK_AGAIN);
+                            }
+                        }
                     }
-                    issued += 1;
+                });
+            }
+            drop(said);
+            let mut on_its_way: BTreeMap<u64, OnItsWay> = BTreeMap::new();
+            // Since when a machine waits for a piece that is still to be asked
+            // for.
+            let mut wanted: BTreeMap<u64, Instant> = BTreeMap::new();
+            let mut failure = None;
+            // What did not come where all else is to: a segment, and pieces,
+            // each until it comes after all.
+            let mut lacks = None;
+            let mut lost: BTreeMap<u64, EngineError> = BTreeMap::new();
+            // What asks for the pieces waits for nothing but the answers that
+            // it hears of all together: a wait for one thing, a buffer say,
+            // would hold up all else that machines wait for.
+            loop {
+                if shared.is_stopped() {
+                    failure.get_or_insert(EngineError::Stopped);
                 }
-                if landed == issued {
+                if failure.is_some() {
+                    given_up.store(true, Ordering::Release);
+                }
+                let fails = failure.is_some();
+                let tells = |share: &mut Option<Share>,
+                             turns: &mut Turns,
+                             on_its_way: &BTreeMap<u64, OnItsWay>| {
+                    if let Some(share) = share {
+                        let left = match fails {
+                            false => left(turns),
+                            true => Left::Nothing,
+                        };
+                        // What is here takes no room, though another answer
+                        // for it is still out.
+                        let (mut needed, mut rest) = (0, 0);
+                        for coming in on_its_way.values().filter(|coming| !coming.here) {
+                            match coming.is_needed() {
+                                true => needed += 1,
+                                false => rest += 1,
+                            }
+                        }
+                        share.has(left, needed, rest, Instant::now());
+                    }
+                };
+                tells(&mut share, &mut turns, &on_its_way);
+                let (mut starved, mut has_room) = (false, true);
+                while failure.is_none()
+                    && let Some(turn) = turns.next()
+                {
+                    let waited = matches!(turn, Turn::Waited(_));
+                    has_room = waited
+                        || match &share {
+                            Some(share) => share.has_room(turn.is_needed(), Instant::now()),
+                            None => (on_its_way.len() as u64) < BRING_IN_FLIGHT,
+                        };
+                    if !has_room {
+                        break;
+                    }
+                    let piece = turn.piece();
+                    let Some(parts) = reading.parts_or_put_off(piece) else {
+                        turns.put_off(piece);
+                        continue;
+                    };
+                    let Some(into) = reading.buffers(on_its_way.len(), &parts, waited) else {
+                        starved = true;
+                        break;
+                    };
+                    turns.begin(piece);
+                    // Nobody waits for the rest once a machine may run.
+                    let class = match turn {
+                        Turn::Near(_) | Turn::Rest(_) if ahead => Class::Background,
+                        Turn::Waited(_) | Turn::First(_) | Turn::Near(_) | Turn::Rest(_) => {
+                            Class::Waited
+                        }
+                    };
+                    reading.ask(piece, parts, into, class);
+                    likely += u64::from(matches!(turn, Turn::First(_)));
+                    around += u64::from(matches!(turn, Turn::Near(_)));
+                    let now = Instant::now();
+                    on_its_way.insert(
+                        piece,
+                        OnItsWay {
+                            since: now,
+                            asked_at: now,
+                            waited_for: wanted.remove(&piece),
+                            needed: turn.is_needed(),
+                            behind: class == Class::Background,
+                            asked: 1,
+                            times: 1,
+                            here: false,
+                        },
+                    );
+                    tells(&mut share, &mut turns, &on_its_way);
+                }
+                tells(&mut share, &mut turns, &on_its_way);
+                let asks_more = failure.is_none() && turns.next().is_some();
+                if on_its_way.is_empty() && !asks_more && all_found {
                     break;
                 }
-                match finished.recv() {
-                    Ok(Ok(())) => landed += 1,
-                    Ok(Err(error)) => {
-                        landed += 1;
-                        failure.get_or_insert(error);
+                let waiting = Instant::now();
+                // Buffers and room that others have come back without a word
+                // here.
+                let mut looks_in = match starved || !has_room {
+                    true => LOOK_AGAIN,
+                    false => WANTED_WITHIN,
+                };
+                // What makes one piece late is most often its own, an answer
+                // that is slow or a packet that was lost: asked for once more,
+                // it comes as soon as any.
+                if failure.is_none()
+                    && let Some(late) = share.as_ref().map(Share::late)
+                {
+                    let on_the_way = on_its_way.len();
+                    let many = |which: fn(&OnItsWay) -> bool| {
+                        on_its_way.values().filter(|coming| which(coming)).count()
+                    };
+                    let may_be_again = (many(OnItsWay::is_needed) / AGAIN_AT_ONCE).max(2);
+                    // One that is here counts no more, however long the other
+                    // answer for it takes.
+                    let mut are_again = many(|coming| {
+                        !coming.here && coming.times > 1 && coming.waited_for.is_none()
+                    });
+                    for (piece, coming) in &mut on_its_way {
+                        if !coming.is_missed() || coming.times >= MOST_ASKED {
+                            continue;
+                        }
+                        let is_waited_for = coming.waited_for.is_some();
+                        let left = late.saturating_sub(waiting - coming.asked_at);
+                        if !left.is_zero() {
+                            looks_in = looks_in.min(left);
+                        } else if (is_waited_for || coming.times > 1 || are_again < may_be_again)
+                            && let Ok(parts) = reading.parts(*piece)
+                            && let Some(into) = reading.buffers(on_the_way, &parts, is_waited_for)
+                        {
+                            are_again += usize::from(!is_waited_for && coming.times == 1);
+                            coming.is_asked_again(waiting);
+                            again += 1;
+                            reading.ask(*piece, parts, into, Class::Waited);
+                        }
                     }
-                    Err(_) => {
-                        failure.get_or_insert(EngineError::Stopped);
-                        break;
+                }
+                let next = heard.recv_timeout(looks_in);
+                if starved {
+                    buffers.since(waiting);
+                }
+                for next in next.into_iter().chain(heard.try_iter()) {
+                    match next {
+                        Heard::Found(ordinal, place, _) => {
+                            for piece in reading.found(ordinal, place) {
+                                turns.again(piece);
+                            }
+                        }
+                        Heard::FoundAll(found) => {
+                            all_found = true;
+                            let found =
+                                found.and_then(|()| match lacks_a_segment(&reading.places) {
+                                    true => Err(EngineError::NotWhole(any.clone())),
+                                    false => Ok(()),
+                                });
+                            if let Err(error) = found {
+                                match ahead {
+                                    true => lacks.get_or_insert(error),
+                                    false => failure.get_or_insert(error),
+                                };
+                            }
+                        }
+                        Heard::Landed(piece, landed) => {
+                            let now = Instant::now();
+                            let Some(coming) = on_its_way.get_mut(&piece) else {
+                                continue;
+                            };
+                            if let Some(share) = &mut share
+                                && landed.is_ok()
+                                && !coming.here
+                            {
+                                share.came(now, now - coming.since);
+                            }
+                            coming.asked -= 1;
+                            match landed {
+                                Ok(()) if coming.here => {}
+                                Ok(()) => {
+                                    coming.here = true;
+                                    lost.remove(&piece);
+                                    if let Some(waited_for) = coming.waited_for {
+                                        let waited = now - waited_for;
+                                        waits.add(waited);
+                                        crate::metered::waited_for_memory(waited);
+                                        tracing::debug!(%layer, piece, ?waited, on_its_way = ?(now - coming.since), "a piece came that a machine waited for");
+                                    }
+                                }
+                                // Asked for twice, it is here or may still come.
+                                Err(error) if coming.here || coming.asked > 0 => {
+                                    tracing::info!(%layer, piece, %error, "one of two reads of a piece failed");
+                                }
+                                // Whoever waits for it asks again, as does
+                                // the bring that comes after this one.
+                                Err(error) if ahead && is_the_pools(&error) => {
+                                    tracing::warn!(%layer, piece, %error, "a piece did not come: the others do");
+                                    turns.lose(piece);
+                                    if let Some(since) = coming.waited_for {
+                                        wanted.insert(piece, since);
+                                    }
+                                    lost.insert(piece, error);
+                                }
+                                Err(error) => {
+                                    failure.get_or_insert(error);
+                                }
+                            }
+                            if coming.asked == 0 {
+                                on_its_way.remove(&piece);
+                            }
+                        }
+                        Heard::Gone(error) => {
+                            let what = format!("bringing {any}");
+                            failure.get_or_insert(not_handed(layer, what, error));
+                        }
+                        Heard::Wanted(asked) => {
+                            let on_the_way = on_its_way.len();
+                            for piece in asked.iter().flat_map(|asked| by_place.pieces_of(asked)) {
+                                turns.look_around(piece);
+                                let Some(coming) = on_its_way.get_mut(&piece) else {
+                                    if turns.want(piece) {
+                                        wanted.entry(piece).or_insert_with(Instant::now);
+                                    }
+                                    continue;
+                                };
+                                if coming.here {
+                                    continue;
+                                }
+                                coming.waited_for.get_or_insert_with(Instant::now);
+                                // In a line with what nobody waits on, it is
+                                // asked for once more, ahead of that.
+                                if coming.behind
+                                    && coming.times < MOST_ASKED
+                                    && failure.is_none()
+                                    && let Ok(parts) = reading.parts(piece)
+                                    && let Some(into) = reading.buffers(on_the_way, &parts, true)
+                                {
+                                    coming.is_asked_again(Instant::now());
+                                    again += 1;
+                                    reading.ask(piece, parts, into, Class::Waited);
+                                }
+                            }
+                        }
                     }
                 }
             }
-            drop(arrived);
-            failure
+            over.store(true, Ordering::Release);
+            drop(reading);
+            let lost = || lost.into_values().next();
+            if let Some(failure) = failure.or(lacks).or_else(lost) {
+                return Err(failure);
+            }
+            let finishing = Instant::now();
+            sink.finish()
+                .map_err(|source| not_handed(layer, format!("finishing {any}"), source))?;
+            Ok(finishing.elapsed())
         });
-        if let Some(failure) = failure {
-            return Err(failure);
-        }
-        let finishing = Instant::now();
-        sink.finish().map_err(|source| EngineError::Io {
-            what: format!("finishing layer of memory {layer}"),
-            source,
-        })?;
+        let finishing = brought?;
         tracing::info!(
             %layer,
             bytes = runs.total,
@@ -901,11 +1530,117 @@ impl Engine {
             pool_wait_ms = pool.ms(BRING_WRITERS),
             module_write_ms = module.ms(BRING_WRITERS),
             buffers_wait_ms = buffers.ms(1),
-            finish_ms = ms(finishing.elapsed()),
+            finish_ms = ms(finishing),
             from,
+            ahead,
+            told_ms,
+            first_pieces = likely,
+            near_pieces = around,
+            waited_pieces = waits.pieces,
+            waited_ms = ms(waits.all),
+            longest_wait_ms = ms(waits.longest),
+            asked_again = again,
+            in_flight = share.as_ref().map_or(BRING_IN_FLIGHT, Share::pace),
+            had_bytes = had,
             "a layer of memory was brought"
         );
         Ok(())
+    }
+}
+
+/// A piece read from the pool, or why it was not.
+type Arrived = (u64, Result<Vec<u8>, EngineError>);
+
+/// Where the pieces of a layer of memory are read from.
+struct Reading<'a> {
+    layout: Stream,
+    places: BTreeMap<u32, PoolPlace>,
+    data_at: u64,
+    runs: &'a Runs,
+    shared: &'a Arc<Shared>,
+    taker: &'a Taker<'a>,
+    /// Where each piece goes once it is in, or has failed.
+    arrived: mpsc::Sender<Arrived>,
+    /// Pieces that cannot be read yet, by the first segment they lie in that
+    /// is still looked for. Nothing is held for them.
+    put_off: BTreeMap<u32, Vec<u64>>,
+}
+
+/// What of a piece lies in one segment, and where in the pool that is.
+struct Part {
+    place: PoolPlace,
+    at: u64,
+    len: usize,
+}
+
+impl Reading<'_> {
+    /// The parts of `piece`; or the first segment it lies in that is still
+    /// looked for.
+    fn parts(&self, piece: u64) -> Result<Vec<Part>, u32> {
+        let from = self.data_at + piece * PIECE;
+        let spans = self.layout.spans(from, self.runs.piece_len(piece));
+        let part = |(ordinal, within, len)| match self.places.get(&ordinal) {
+            Some(place) => Ok(Part {
+                at: place.at + within,
+                place: place.clone(),
+                len: len as usize,
+            }),
+            None => Err(ordinal),
+        };
+        spans.into_iter().map(part).collect()
+    }
+
+    /// As [`Self::parts`]; a piece that has none yet is put off until the
+    /// segment it lacks is found.
+    fn parts_or_put_off(&mut self, piece: u64) -> Option<Vec<Part>> {
+        self.parts(piece)
+            .map_err(|lacks| self.put_off.entry(lacks).or_default().push(piece))
+            .ok()
+    }
+
+    /// Segment `ordinal` of the layer is at `place`. Says which pieces were
+    /// put off until that is known.
+    fn found(&mut self, ordinal: u32, place: PoolPlace) -> Vec<u64> {
+        self.places.insert(ordinal, place);
+        self.put_off.remove(&ordinal).unwrap_or_default()
+    }
+
+    /// A buffer for each of `parts`, if there are that many, with so many
+    /// pieces on their way already: no wait for one while others are held.
+    fn buffers(&self, on_the_way: usize, parts: &[Part], waited: bool) -> Option<Vec<Vec<u8>>> {
+        let lens: Vec<usize> = parts.iter().map(|part| part.len).collect();
+        match waited {
+            true => self.taker.try_take_ahead(on_the_way, &lens),
+            false => self.taker.try_take(on_the_way, &lens),
+        }
+    }
+
+    /// Asks the pool for `parts` of `piece`, each to be read into its buffer.
+    fn ask(&self, piece: u64, parts: Vec<Part>, into: Vec<Vec<u8>>, class: Class) {
+        match class {
+            Class::Waited => self.issue(piece, parts, into),
+            Class::Background => virtax_pool::in_background(|| self.issue(piece, parts, into)),
+        }
+    }
+
+    fn issue(&self, piece: u64, parts: Vec<Part>, into: Vec<Vec<u8>>) {
+        let gathering = Arc::new(Mutex::new(Gathering::of(parts.len())));
+        for (nth, (part, into)) in parts.into_iter().zip(into).enumerate() {
+            let (arrived, shared) = (self.arrived.clone(), Arc::clone(self.shared));
+            let gathering = Arc::clone(&gathering);
+            part.place.pool.read_into_then(
+                part.at,
+                into,
+                Box::new(move |read| {
+                    let mut held = gathering.lock().unwrap_or_else(PoisonError::into_inner);
+                    let whole = held.came(nth, read, &shared.pieces);
+                    drop(held);
+                    if let Some(outcome) = whole {
+                        let _ = arrived.send((piece, outcome));
+                    }
+                }),
+            );
+        }
     }
 }
 

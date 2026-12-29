@@ -1,15 +1,22 @@
 use std::io;
 use std::path::PathBuf;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::Arc;
+use std::time::Duration;
 
 use virtax_host_module::{
-    Incoming, MemoryLayerName, NoSuchLayer, Outgoing, OutgoingFailure, Pages, Storage,
+    Incoming, MemoryLayerName, NoSuchLayer, Outgoing, OutgoingFailure, PAGE, Pages, Storage,
 };
+use virtax_machine::Bytes;
 
-use crate::engine::{PageSink, PageSource};
+use crate::engine::{Beneath, Have, PageSink, PageSource};
 
 pub trait Module: Send + Sync {
     fn outgoing(&self, layer: &MemoryLayerName) -> io::Result<Box<dyn PageSource>>;
+    /// Whether the layer is here, all of it.
+    fn is_whole(&self, layer: &MemoryLayerName) -> bool;
+    /// A layer to read some pages of, all of it here or what has come of it so
+    /// far: what it has is not listed, which takes long of a large one.
+    fn beneath(&self, layer: &MemoryLayerName) -> io::Result<Box<dyn Beneath>>;
     fn incoming(&self, layer: &MemoryLayerName) -> io::Result<Box<dyn PageSink>>;
 }
 
@@ -50,47 +57,75 @@ impl PageSource for Out {
     }
 }
 
-struct In {
-    layer: RwLock<Option<Incoming>>,
+struct Under(Outgoing);
+
+impl Beneath for Under {
+    fn have(&self, first: u64) -> io::Result<Have> {
+        let (has, unsaid) = self.0.has(first)?;
+        Ok(Have { has, unsaid })
+    }
+
+    fn read(&self, from: u64, into: &mut [u8]) -> io::Result<()> {
+        self.0.read(from, into)
+    }
 }
+
+struct In(Incoming);
 
 impl PageSink for In {
     fn write(&self, from: u64, data: &[u8]) -> io::Result<()> {
-        match self
-            .layer
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-        {
-            Some(layer) => layer.write(from, data),
-            None => Err(io::Error::other("the layer of memory is finished already")),
-        }
+        self.0.write(from, data)
     }
 
     fn finish(&self) -> io::Result<()> {
-        let taken = self
-            .layer
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        match taken {
-            Some(layer) => layer.finish(),
-            None => Err(io::Error::other("the layer of memory is finished already")),
+        self.0.make_whole()
+    }
+
+    fn expect(&self, pages: &[Pages]) -> io::Result<bool> {
+        match self.0.expect(pages) {
+            Ok(()) => Ok(true),
+            // A host module of a build before takes no pages told ahead.
+            Err(error) if error.raw_os_error() == Some(libc::ENOTTY) => Ok(false),
+            Err(error) => Err(error),
         }
+    }
+
+    fn held(&self) -> io::Result<Vec<Pages>> {
+        self.0.pages()
+    }
+
+    fn wanted(&self, within: Duration) -> io::Result<Vec<Pages>> {
+        let pages = self.0.wanted(within)?.into_iter();
+        Ok(pages
+            .map(|page| Pages {
+                from: Bytes(page * PAGE),
+                size: Bytes(PAGE),
+            })
+            .collect())
     }
 }
 
 impl Module for HostModule {
     fn outgoing(&self, layer: &MemoryLayerName) -> io::Result<Box<dyn PageSource>> {
-        let outgoing = self
+        let layer = self
             .storage()?
             .outgoing(layer)?
             .map_err(|failure: OutgoingFailure| refused(failure))?;
-        let pages = outgoing.pages()?;
-        Ok(Box::new(Out {
-            layer: outgoing,
-            pages,
-        }))
+        let pages = layer.pages()?;
+        Ok(Box::new(Out { layer, pages }))
+    }
+
+    fn is_whole(&self, layer: &MemoryLayerName) -> bool {
+        let opened = self.storage().and_then(|storage| storage.outgoing(layer));
+        matches!(opened, Ok(Ok(_)))
+    }
+
+    fn beneath(&self, layer: &MemoryLayerName) -> io::Result<Box<dyn Beneath>> {
+        let layer = self
+            .storage()?
+            .partly(layer)?
+            .map_err(|failure: OutgoingFailure| refused(failure))?;
+        Ok(Box::new(Under(layer)))
     }
 
     fn incoming(&self, layer: &MemoryLayerName) -> io::Result<Box<dyn PageSink>> {
@@ -98,8 +133,6 @@ impl Module for HostModule {
             .storage()?
             .incoming(layer)?
             .map_err(|failure: NoSuchLayer| refused(failure))?;
-        Ok(Box::new(In {
-            layer: RwLock::new(Some(incoming)),
-        }))
+        Ok(Box::new(In(incoming)))
     }
 }

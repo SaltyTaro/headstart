@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
-use virtax_cluster::configuration::{MoveConnections, MoveReader, MoveWay};
+use virtax_cluster::configuration::{MoveConnections, MoveReader, MoveWay, StartWay};
 use virtax_cluster::{Configuration, Overcommit};
 use virtax_fabric_endpoint::Endpoint;
 
@@ -359,6 +359,13 @@ fn own_for_worker(node: &WorkerNode) -> Result<toml::map::Map<String, toml::Valu
             MoveWay::Pool => "pool",
         };
         own.insert("move_way".to_owned(), toml::Value::String(way.to_owned()));
+    }
+    if let Some(start_way) = node.start_way {
+        let way = match start_way {
+            StartWay::Ahead => "ahead",
+            StartWay::Whole => "whole",
+        };
+        own.insert("start_way".to_owned(), toml::Value::String(way.to_owned()));
     }
     if let Some(move_reader) = node.move_reader {
         let reader = match move_reader {

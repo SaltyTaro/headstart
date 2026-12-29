@@ -19,6 +19,17 @@ pub enum Received {
     HeldAlready,
 }
 
+/// How much of a layer of memory the host module has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Has {
+    /// All of it.
+    All,
+    /// Not all of it yet: the rest is still to come.
+    Some,
+    /// It has no such layer.
+    None,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Done,
@@ -54,6 +65,36 @@ pub trait Memory: Send + Sync + 'static {
     fn forget(&self, layer: &MemoryLayerName) -> anyhow::Result<Outcome>;
 
     fn held(&self, layer: &MemoryLayerName) -> anyhow::Result<u64>;
+
+    /// How much of `layer` is here.
+    fn has(&self, layer: &MemoryLayerName) -> anyhow::Result<Has> {
+        let _ = layer;
+        Ok(Has::All)
+    }
+
+    /// The pages the machine of `region` touched first since the region was
+    /// made, by their numbers, in that order: the first few of them, and
+    /// none from a module that does not keep it.
+    fn trail(&self, region: &RegionName) -> anyhow::Result<Vec<u32>> {
+        let _ = region;
+        Ok(Vec::new())
+    }
+
+    /// As [`Self::trail`], with how many places of the module's notes that
+    /// takes: a page the machine read first and wrote later takes two.
+    fn noted(&self, region: &RegionName) -> anyhow::Result<(Vec<u32>, usize)> {
+        let pages = self.trail(region)?;
+        let places = pages.len();
+        Ok((pages, places))
+    }
+
+    /// Forgets what touched `region` so far: `trail` tells what its machine
+    /// touches from now on, pages it touched before among them where `unmap`
+    /// has all of the region unmapped.
+    fn restart_trail(&self, region: &RegionName, unmap: bool) -> anyhow::Result<()> {
+        let _ = (region, unmap);
+        Ok(())
+    }
 
     /// The pages of `region`, `size` bytes, written since this was last asked:
     /// runs of (start in the region, bytes).
@@ -373,7 +414,7 @@ impl<R: Regions> ByRegion<R> {
     }
 }
 
-const PAGE: u64 = 4096;
+pub(crate) const PAGE: u64 = 4096;
 
 impl<R: Regions> PagesOut for ByRegion<R> {
     fn read(&self, at: u64, into: &mut [u8]) -> anyhow::Result<()> {
@@ -950,6 +991,40 @@ impl Memory for Module {
             .holds(&layer(name)?)?
             .map_err(|_| anyhow::anyhow!("no such layer of memory {name}"))?;
         Ok(runs.iter().map(|run| run.size.0).sum())
+    }
+
+    fn trail(&self, region: &RegionName) -> anyhow::Result<Vec<u32>> {
+        control()?
+            .trail(&region_name(region)?)?
+            .map_err(|_| anyhow::anyhow!("no such region {region}"))
+    }
+
+    fn noted(&self, region: &RegionName) -> anyhow::Result<(Vec<u32>, usize)> {
+        control()?
+            .noted(&region_name(region)?)?
+            .map_err(|_| anyhow::anyhow!("no such region {region}"))
+    }
+
+    fn restart_trail(&self, region: &RegionName, unmap: bool) -> anyhow::Result<()> {
+        control()?
+            .restart_trail(&region_name(region)?, unmap)?
+            .map_err(|_| anyhow::anyhow!("no such region {region}"))
+    }
+
+    fn has(&self, name: &MemoryLayerName) -> anyhow::Result<Has> {
+        let storage =
+            module::Storage::open().context("the host module's storage device does not open")?;
+        match storage.outgoing(&layer(name)?) {
+            Ok(Ok(_)) => Ok(Has::All),
+            Ok(Err(module::OutgoingFailure::NoSuchLayer(_))) => Ok(Has::None),
+            // A machine's own layer, which it writes itself.
+            Ok(Err(_)) => Ok(Has::All),
+            // A layer is handed out to be saved only once it is whole.
+            Err(error) if error.raw_os_error() == Some(libc::EBUSY) => Ok(Has::Some),
+            Err(error) => {
+                Err(error).with_context(|| format!("the layer of memory {name} is not looked at"))
+            }
+        }
     }
 
     /// The pages written since last asked. An error here is fatal to a move

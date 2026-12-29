@@ -1,5 +1,5 @@
 use std::sync::LazyLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::{Counter, Histogram};
@@ -12,6 +12,7 @@ struct Instruments {
     push_duration: Histogram<f64>,
     cache_evicted: Counter<u64>,
     write_wait: Histogram<f64>,
+    memory_wait: Histogram<f64>,
     unkept: Counter<u64>,
 }
 
@@ -41,6 +42,16 @@ static INSTRUMENTS: LazyLock<Instruments> = LazyLock::new(|| {
         write_wait: meter
             .f64_histogram(storage::WRITE_WAIT_DURATION)
             .with_unit("s")
+            .build(),
+        memory_wait: meter
+            .f64_histogram(storage::MEMORY_WAIT_DURATION)
+            .with_unit("s")
+            // One read from a bucket takes tens of milliseconds: the default
+            // buckets, the least of which ends at 5 s, would not tell.
+            .with_boundaries(vec![
+                0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.25, 0.5, 1.0, 2.5,
+                10.0,
+            ])
             .build(),
         unkept: meter
             .u64_counter(storage::CHUNK_UNKEPT_BYTES)
@@ -98,6 +109,12 @@ pub fn waited(since: Instant, gave_up: bool) {
             },
         )],
     );
+}
+
+/// A machine that runs before all of its memory is here waited so long for a
+/// piece of it.
+pub fn waited_for_memory(waited: Duration) {
+    INSTRUMENTS.memory_wait.record(waited.as_secs_f64(), &[]);
 }
 
 pub fn evicted(bytes: u64) {

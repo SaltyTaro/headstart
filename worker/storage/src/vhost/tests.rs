@@ -16,6 +16,7 @@ use vm_memory::mmap::MmapRegion;
 use vm_memory::{Bytes, FileOffset, GuestAddress, GuestMemoryMmap, GuestRegionMmap};
 use vmm_sys_util::eventfd::EventFd;
 
+use super::request::touch;
 use super::{Block, VERSION_1, id, serve};
 
 const MEMORY: usize = 1 << 20;
@@ -130,15 +131,26 @@ fn the_ring_base_is_given_only_once_every_request_taken_is_answered() {
     check_ring(&memfd(), || {});
 }
 
-fn check_ring(file: &File, before_kick: impl FnOnce()) {
+/// The machine's memory in `file`, and where this process has it mapped.
+fn memory_of(file: &File) -> (GuestMemoryMmap, u64) {
     let region =
         MmapRegion::from_file(FileOffset::new(file.try_clone().unwrap(), 0), MEMORY).unwrap();
     let user = region.as_ptr() as u64;
-    let memory =
-        GuestMemoryMmap::from_regions(vec![GuestRegionMmap::new(region, GuestAddress(0)).unwrap()])
-            .unwrap();
+    let region = GuestRegionMmap::new(region, GuestAddress(0)).unwrap();
+    (GuestMemoryMmap::from_regions(vec![region]).unwrap(), user)
+}
 
-    let block = Arc::new(Gated::default());
+/// `block` served to a machine whose memory is `file`, at `user` here, with
+/// one queue; what to kick it with, and what serves it.
+struct Served {
+    frontend: Frontend,
+    kick: EventFd,
+    _call: EventFd,
+    mapped: Arc<super::Mapped>,
+    serving: std::thread::JoinHandle<std::io::Result<()>>,
+}
+
+fn served(block: &Arc<Gated>, file: &File, user: u64) -> Served {
     let mapped: Arc<super::Mapped> = Arc::default();
     let (ours, theirs) = UnixStream::pair().unwrap();
     let serving = std::thread::spawn({
@@ -157,6 +169,7 @@ fn check_ring(file: &File, before_kick: impl FnOnce()) {
                     mapped: &mapped,
                 },
             )
+            .map_err(|error| std::io::Error::other(error.to_string()))
         }
     });
     let mut frontend = Frontend::from_stream(ours, 1);
@@ -204,7 +217,25 @@ fn check_ring(file: &File, before_kick: impl FnOnce()) {
     frontend.set_vring_call(0, &call).unwrap();
     frontend.set_vring_kick(0, &kick).unwrap();
     frontend.set_vring_enable(0, true).unwrap();
+    Served {
+        frontend,
+        kick,
+        _call: call,
+        mapped,
+        serving,
+    }
+}
 
+fn check_ring(file: &File, before_kick: impl FnOnce()) {
+    let (memory, user) = memory_of(file);
+    let block = Arc::new(Gated::default());
+    let Served {
+        frontend,
+        kick,
+        mapped,
+        serving,
+        ..
+    } = served(&block, file, user);
     read_request(&memory, 0, 8);
     read_request(&memory, 1, 16);
     memory.write_obj(2u16, GuestAddress(AVAILABLE + 2)).unwrap();
@@ -289,6 +320,125 @@ fn the_host_module_s_memory_is_served_and_what_the_server_writes_is_counted_as_w
     }
     drop(memory);
     control.remove(&region.name).unwrap().unwrap();
+}
+
+/// A disk copies what it reads into pages of the machine that were written to
+/// just before: with one of them only read, or passed over, it waits for the
+/// machine's memory with its locks held. An optimized build must not leave
+/// that out as a write that changes nothing, which this shows only when it is
+/// built so.
+#[test]
+fn every_page_a_disk_reads_into_is_written_to_before() {
+    const PAGE: usize = 4096;
+    const PAGES: usize = 8;
+    /// The page is there, and this process's own: it was written to.
+    const THERE: u64 = 1 << 63;
+    const OWN: u64 = 1 << 56;
+    let region = MmapRegion::<()>::new(PAGES * PAGE).unwrap();
+    let start = region.as_ptr();
+    // SAFETY: the mapping just made, whole.
+    let small = unsafe { libc::madvise(start.cast(), PAGES * PAGE, libc::MADV_NOHUGEPAGE) };
+    assert_eq!(small, 0, "each page faults by itself");
+    let pages = |of: u64| -> Vec<usize> {
+        let map = File::open("/proc/self/pagemap").unwrap();
+        let entry = |page: &usize| {
+            let mut entry = [0; 8];
+            let at = (start as usize / PAGE + page) * entry.len();
+            std::os::unix::fs::FileExt::read_exact_at(&map, &mut entry, at as u64).unwrap();
+            u64::from_ne_bytes(entry) & of == of
+        };
+        (0..PAGES).filter(entry).collect()
+    };
+    // From the midst of the third page to the first byte of the sixth.
+    let (at, len) = (2 * PAGE + 100, 3 * PAGE - 99);
+    touch(start.wrapping_add(at), len, false);
+    assert_eq!(pages(THERE), [2, 3, 4, 5]);
+    assert_eq!(pages(THERE | OWN), [0; 0], "only read");
+    touch(start.wrapping_add(at), len, true);
+    assert_eq!(pages(THERE | OWN), [2, 3, 4, 5]);
+    assert_eq!(pages(THERE), [2, 3, 4, 5], "and no other");
+    // SAFETY: as above, and nothing else has it.
+    let bytes = unsafe { std::slice::from_raw_parts_mut(start, PAGES * PAGE) };
+    bytes.fill(0xa5);
+    touch(start, PAGES * PAGE, true);
+    assert!(bytes.iter().all(|byte| *byte == 0xa5), "left as it was");
+}
+
+/// A machine is killed while its memory is still to come, with a write of its
+/// that waits for a page of it, or a read, or an answer that waits for the
+/// ring. The storage server lets go of its memory at once all the same, and
+/// nothing goes on waiting: the page never comes.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_machine_s_memory_is_let_go_of_while_a_request_waits_for_a_page_of_it() {
+    const PAGE: u64 = 4096;
+    let control = Control::open().unwrap();
+    let storage = virtax_host_module::Storage::open().unwrap();
+    let pages = MEMORY as u64 / PAGE;
+    let data = (BUFFERS + 0x1000) / PAGE;
+    let wait = |kind: u32, lacks: u64| {
+        let label = format!("virtax-goes-{}-{kind}-{lacks}", std::process::id());
+        let layer = MemoryLayerName::try_from(label.as_str()).unwrap();
+        control
+            .receive(&layer, Size(MEMORY as u64))
+            .unwrap()
+            .unwrap();
+        let incoming = storage.incoming(&layer).unwrap().unwrap();
+        let all = virtax_host_module::Pages {
+            from: Size(0),
+            size: Size(MEMORY as u64),
+        };
+        incoming.expect(&[all]).unwrap();
+        // The machine wrote its rings and its request before it slept.
+        let slept = memfd();
+        let (before, _) = memory_of(&slept);
+        read_request(&before, 0, 8);
+        before.write_obj(kind, GuestAddress(BUFFERS)).unwrap();
+        let flags = if kind == 0 { NEXT | WRITE } else { NEXT };
+        descriptor(&before, 1, BUFFERS + 0x1000, 4096, flags, 2);
+        before.write_obj(1u16, GuestAddress(AVAILABLE + 2)).unwrap();
+        for page in (0..pages).filter(|page| *page != lacks) {
+            let mut bytes = [0; PAGE as usize];
+            before
+                .read_slice(&mut bytes, GuestAddress(page * PAGE))
+                .unwrap();
+            incoming.write(page * PAGE, &bytes).unwrap();
+        }
+        let own = MemoryLayerName::try_from(format!("{label}-own")).unwrap();
+        let over = std::slice::from_ref(&layer);
+        let region = control
+            .create(Size(MEMORY as u64), over, &own)
+            .unwrap()
+            .unwrap();
+        let name = MemoryName::try_from(label.as_str()).unwrap();
+        control.map(&region.name, &name, Size(0)).unwrap().unwrap();
+        let memory = virtax_host_module::Memory::take(&name).unwrap().unwrap();
+        let (here, user) = memory_of(memory.file());
+        let block = Arc::new(Gated::default());
+        block.open();
+        let served = served(&block, memory.file(), user);
+        served.kick.write(1).unwrap();
+        let asked = incoming.wanted(Duration::from_secs(10)).unwrap();
+        assert_eq!(asked, [lacks], "it waits for the page that lacks");
+        std::thread::sleep(Duration::from_millis(50));
+        let began = std::time::Instant::now();
+        served.mapped.let_go();
+        let took = began.elapsed();
+        assert!(
+            took < Duration::from_millis(500),
+            "let go of after {took:?}"
+        );
+        drop(served.frontend);
+        let _ = served.serving.join().unwrap();
+        let ended = began.elapsed();
+        assert!(ended < Duration::from_secs(5), "ended after {ended:?}");
+        drop((here, memory));
+        control.remove(&region.name).unwrap().unwrap();
+        control.forget(&layer).unwrap().unwrap();
+    };
+    wait(1, data);
+    wait(0, data);
+    wait(0, USED / PAGE);
 }
 
 struct Growing(AtomicU64);

@@ -419,6 +419,18 @@ impl virtax_storage::memory::Module for Memories {
         }))
     }
 
+    fn is_whole(&self, layer: &virtax_host_module::MemoryLayerName) -> bool {
+        let name = MemoryLayerName::from(layer.as_str());
+        self.kept.lock().unwrap().here.contains_key(&name)
+    }
+
+    fn beneath(
+        &self,
+        layer: &virtax_host_module::MemoryLayerName,
+    ) -> std::io::Result<Box<dyn virtax_storage::engine::Beneath>> {
+        Err(std::io::Error::other(format!("nothing of {layer} is read")))
+    }
+
     fn incoming(
         &self,
         layer: &virtax_host_module::MemoryLayerName,

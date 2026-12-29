@@ -161,6 +161,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     pub(super) fn remove_counted(&self, region: &RegionName) -> anyhow::Result<Outcome> {
         let outcome = self.parts.memory.remove(region)?;
         if outcome == Outcome::Done {
+            lock(&self.touched_before).remove(region);
             self.regions_removed
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }

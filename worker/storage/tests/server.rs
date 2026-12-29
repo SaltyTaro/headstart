@@ -11,7 +11,7 @@ use tonic::Streaming;
 use tonic::transport::Channel;
 use virtax_host_module::{MemoryLayerName, Pages};
 use virtax_machine::Bytes;
-use virtax_storage::engine::{PageSink, PageSource};
+use virtax_storage::engine::{Beneath, Have, PageSink, PageSource};
 use virtax_storage::memory::Module;
 use virtax_storage::storage_client::StorageClient;
 use virtax_storage::storage_link_client::StorageLinkClient;
@@ -218,6 +218,27 @@ impl PageSink for Sink {
         self.0.0.lock().expect("the fixture works").finished = true;
         Ok(())
     }
+
+    fn expect(&self, _: &[Pages]) -> io::Result<bool> {
+        Ok(true)
+    }
+}
+
+/// A layer under the one that is saved: every page of it is full of its byte.
+struct Lower(u8);
+
+impl Beneath for Lower {
+    fn have(&self, _: u64) -> io::Result<Have> {
+        Ok(Have {
+            has: u64::MAX,
+            unsaid: 0,
+        })
+    }
+
+    fn read(&self, _: u64, into: &mut [u8]) -> io::Result<()> {
+        into.fill(self.0);
+        Ok(())
+    }
 }
 
 impl Module for FakeModule {
@@ -225,6 +246,17 @@ impl Module for FakeModule {
         Ok(Box::new(Source(
             self.0.lock().expect("the fixture works").pages.clone(),
         )))
+    }
+
+    fn is_whole(&self, _: &MemoryLayerName) -> bool {
+        false
+    }
+
+    fn beneath(&self, layer: &MemoryLayerName) -> io::Result<Box<dyn Beneath>> {
+        match layer.as_str().strip_prefix("full-of-") {
+            Some(byte) => Ok(Box::new(Lower(byte.parse().map_err(io::Error::other)?))),
+            None => Err(io::Error::from_raw_os_error(libc::EBUSY)),
+        }
     }
 
     fn incoming(&self, _: &MemoryLayerName) -> io::Result<Box<dyn PageSink>> {
@@ -702,6 +734,7 @@ async fn a_saved_layer_of_memory_is_told_whole_and_a_brought_one_is_handed_in_an
     let mut worker = server.talk().await;
     worker.order(ordered::Order::Save(virtax_storage::OrderSave {
         layer: "point-1".to_owned(),
+        ..Default::default()
     }));
     let asked = worker.asked().await;
     assert_eq!(
@@ -730,6 +763,7 @@ async fn a_saved_layer_of_memory_is_told_whole_and_a_brought_one_is_handed_in_an
 
     worker.order(ordered::Order::Bring(virtax_storage::OrderBring {
         layers: vec!["point-1".to_owned()],
+        ahead: false,
     }));
     let asked = worker.asked().await;
     assert_eq!(
@@ -754,6 +788,27 @@ async fn a_saved_layer_of_memory_is_told_whole_and_a_brought_one_is_handed_in_an
         assert!(kept.finished);
         assert!(kept.brought == pages);
     }
+
+    worker.order(ordered::Order::Bring(virtax_storage::OrderBring {
+        layers: vec!["point-1".to_owned()],
+        ahead: true,
+    }));
+    let asked = worker.asked().await;
+    let to = worker.cluster.answer(asked.ask.expect("a question"), 0);
+    worker.answer(asked.question, to);
+    assert_eq!(
+        worker.told().await,
+        told::Told::Coming(virtax_storage::TellComing {
+            layer: "point-1".to_owned(),
+        }),
+        "a machine may start over a layer ordered ahead before it is here"
+    );
+    assert_eq!(
+        worker.told().await,
+        told::Told::Here(virtax_storage::TellHere {
+            layer: "point-1".to_owned(),
+        })
+    );
     drop(worker);
     server.stop().await;
 }
@@ -1305,6 +1360,7 @@ async fn a_layer_of_memory_goes_from_the_module_to_the_pool_and_back_into_the_mo
     };
     worker.order(ordered::Order::Save(virtax_storage::OrderSave {
         layer: shared.as_str().to_owned(),
+        ..Default::default()
     }));
     assert_eq!(
         whole_named(worker.told().await),
@@ -1317,6 +1373,7 @@ async fn a_layer_of_memory_goes_from_the_module_to_the_pool_and_back_into_the_mo
     control.receive(&shared, size).unwrap().unwrap();
     worker.order(ordered::Order::Bring(virtax_storage::OrderBring {
         layers: vec![shared.as_str().to_owned()],
+        ahead: false,
     }));
     assert_eq!(
         worker.told().await,
@@ -1412,6 +1469,14 @@ impl Module for PatternModule {
         Ok(Box::new(PatternSource(self.0.clone())))
     }
 
+    fn is_whole(&self, _: &MemoryLayerName) -> bool {
+        false
+    }
+
+    fn beneath(&self, _: &MemoryLayerName) -> io::Result<Box<dyn Beneath>> {
+        Err(io::Error::other("nothing lies under it"))
+    }
+
     fn incoming(&self, _: &MemoryLayerName) -> io::Result<Box<dyn PageSink>> {
         Ok(Box::new(PatternSink(self.0.clone())))
     }
@@ -1479,6 +1544,7 @@ async fn a_layer_of_memory_and_a_frozen_layer_of_a_disk_go_into_the_pool_and_mem
             let started = tokio::time::Instant::now();
             worker.order(ordered::Order::Save(virtax_storage::OrderSave {
                 layer: layer.clone(),
+                ..Default::default()
             }));
             assert_eq!(
                 whole_named(worker.told().await),
@@ -1488,6 +1554,7 @@ async fn a_layer_of_memory_and_a_frozen_layer_of_a_disk_go_into_the_pool_and_mem
             let started = tokio::time::Instant::now();
             worker.order(ordered::Order::Bring(virtax_storage::OrderBring {
                 layers: vec![layer.clone()],
+                ahead: false,
             }));
             assert_eq!(
                 worker.told().await,

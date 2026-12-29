@@ -75,6 +75,17 @@ impl virtax_storage::memory::Module for NoMemory {
         Err(std::io::Error::other("no memory here"))
     }
 
+    fn is_whole(&self, _: &virtax_host_module::MemoryLayerName) -> bool {
+        false
+    }
+
+    fn beneath(
+        &self,
+        _: &virtax_host_module::MemoryLayerName,
+    ) -> std::io::Result<Box<dyn engine::Beneath>> {
+        Err(std::io::Error::other("no memory here"))
+    }
+
     fn incoming(
         &self,
         _: &virtax_host_module::MemoryLayerName,

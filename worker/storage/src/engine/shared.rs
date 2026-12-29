@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -8,9 +9,10 @@ use super::EngineError;
 use super::cluster::PoolName;
 use super::cluster::{AnyLayer, Asking, Cluster, PoolFull, Segment, Told};
 use super::format::SegmentKind;
+use super::pace::Pace;
 use super::pieces::Pieces;
-use super::place::{Found, PoolPlace, Pools};
-use super::pool::LetGo;
+use super::place::{Behind, Found, PoolPlace, Pools};
+use super::pool::{LetGo, PoolIo};
 use super::store::ChunkWriter;
 
 /// How long a drop waits for its layers' give-backs kept for a put still on
@@ -77,6 +79,11 @@ pub struct Shared {
     pub chunk: u64,
     pub writer: Mutex<super::store::Keeping>,
     pub pieces: Pieces,
+    /// The pace of the brings of memory that machines run over already, from
+    /// each pool, and from the copies that pins keep on this worker: how long
+    /// a piece takes from one says nothing of another.
+    paces: BTreeMap<PoolName, Pace>,
+    pace_here: Pace,
     stopped: AtomicBool,
     threads: Mutex<Vec<JoinHandle<()>>>,
     /// Held by a stop for as long as it waits for the threads: a second
@@ -133,6 +140,18 @@ impl Shared {
         writer: ChunkWriter,
         pieces: Pieces,
     ) -> Self {
+        // Half of what a save keeps on its way to the pool is a first guess
+        // at what keeps it busy the other way.
+        let pace = |pool: Option<&Arc<dyn PoolIo>>| {
+            let asked = pool.map(|pool| pool.writes_in_flight());
+            let first = asked.unwrap_or_default() / super::format::PIECE / 2;
+            Pace::new(first, pieces.most() as u64)
+        };
+        let paces = pools
+            .each()
+            .map(|(name, pool)| (name.clone(), pace(Some(pool))))
+            .collect();
+        let pace_here = pace(None);
         Self {
             room_back: AtomicU64::new(0),
             room_woken: (Mutex::new(()), std::sync::Condvar::new()),
@@ -147,6 +166,8 @@ impl Shared {
             chunk,
             writer: Mutex::new(writer.chunks),
             pieces,
+            paces,
+            pace_here,
             stopped: AtomicBool::new(false),
             threads: Mutex::new(Vec::new()),
             joining: Mutex::new(()),
@@ -163,6 +184,13 @@ impl Shared {
             #[cfg(feature = "testing")]
             between_store_reads: Mutex::new(None),
         }
+    }
+
+    /// The pace of what comes from `pool`; without one, or with one that is
+    /// not known here, that of the copies on this worker.
+    pub(super) fn pace(&self, pool: Option<&PoolName>) -> &Pace {
+        pool.and_then(|pool| self.paces.get(pool))
+            .unwrap_or(&self.pace_here)
     }
 
     /// Runs the test's hook, if any, between an order's two looks at the
@@ -635,7 +663,19 @@ impl Shared {
         layer: &AnyLayer,
         segments: &[Segment],
     ) -> Result<Found, EngineError> {
-        let found = self.pools.find(layer, segments)?;
+        self.find_saying(layer, segments, Behind::default(), &mut |_, _, _| {})
+    }
+
+    /// As [`Self::find`], saying each place as it is found (see
+    /// [`Pools::find_saying`]).
+    pub(super) fn find_saying(
+        &self,
+        layer: &AnyLayer,
+        segments: &[Segment],
+        behind: Behind,
+        found_one: &mut dyn FnMut(&super::format::SegmentHeader, &super::place::PoolPlace, &[u8]),
+    ) -> Result<Found, EngineError> {
+        let found = self.pools.find_saying(layer, segments, behind, found_one)?;
         self.adopt(layer, &found);
         Ok(found)
     }
@@ -646,8 +686,9 @@ impl Shared {
         &self,
         layer: &AnyLayer,
         segments: &[Segment],
+        behind: Behind,
     ) -> Result<Found, EngineError> {
-        let found = self.pools.find_all(layer, segments)?;
+        let found = self.pools.find_all(layer, segments, behind)?;
         self.adopt(layer, &found);
         Ok(found)
     }

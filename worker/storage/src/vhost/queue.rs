@@ -376,6 +376,7 @@ impl Running {
         let thread = std::thread::Builder::new()
             .name(format!("virtax-blk-q{index}"))
             .spawn(move || {
+                request::wait_for_rings(shared.serving.memory.as_ref(), &locked(&shared.queue));
                 shared.take_again(&again);
                 run(&shared, &kick, &stopping)
             })?;

@@ -25,6 +25,7 @@ struct Instruments {
     root_disk_total: Gauge<u64>,
     root_disk_available: Gauge<u64>,
     machines: Gauge<u64>,
+    memory_to_come: Gauge<u64>,
     vmm_start: Histogram<f64>,
     begin: Histogram<f64>,
     image_convert: Histogram<f64>,
@@ -82,6 +83,10 @@ static INSTRUMENTS: LazyLock<Instruments> = LazyLock::new(|| {
             .build(),
         machines: meter
             .u64_gauge(worker::MACHINES)
+            .with_unit("{machine}")
+            .build(),
+        memory_to_come: meter
+            .u64_gauge(worker::MACHINES_MEMORY_TO_COME)
             .with_unit("{machine}")
             .build(),
         vmm_start: meter
@@ -271,6 +276,11 @@ pub fn machines(phases: impl IntoIterator<Item = Phase>) {
             .machines
             .record(count, &[KeyValue::new("virtax.machine.phase", phase)]);
     }
+}
+
+/// So many machines run before all of their memory is here.
+pub fn memory_to_come(machines: usize) {
+    INSTRUMENTS.memory_to_come.record(machines as u64, &[]);
 }
 
 pub fn vmm_started(since: Instant, kind: MachineKind, outcome: Outcome) {

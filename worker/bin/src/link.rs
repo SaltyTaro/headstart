@@ -44,6 +44,18 @@ impl TryFrom<wire::AnyLayer> for LocalLayer {
     }
 }
 
+/// The pages a machine touched first of its memory since it last started, by
+/// their numbers, in order; as many as they may be, only their count is ever
+/// printed.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Touched(pub Arc<[u32]>);
+
+impl std::fmt::Debug for Touched {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "{} pages", self.0.len())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Order {
     Warm(VolumeName),
@@ -58,8 +70,23 @@ pub enum Order {
         live: LayerName,
         if_written: bool,
     },
-    Save(MemoryLayerName),
-    Bring(Vec<MemoryLayerName>),
+    /// Saves a layer of memory to the pool, what its machine `touched` first
+    /// ahead of the rest: its own pages, and those of the layers `under` it,
+    /// the next one first, of which the first `small` have little in them.
+    Save {
+        layer: MemoryLayerName,
+        touched: Touched,
+        under: Vec<MemoryLayerName>,
+        small: u32,
+    },
+    /// Brings layers of memory from the pool, a machine's lowest first; with
+    /// `ahead`, a machine is to start over them before all of them has come:
+    /// the storage server tells each coming once it may, and reads what the
+    /// machine touches first, at the front of the last, ahead of the rest.
+    Bring {
+        layers: Vec<MemoryLayerName>,
+        ahead: bool,
+    },
     Keep {
         point: PointId,
         state: Saved,
@@ -187,9 +214,20 @@ fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wi
                 live: live.0,
                 if_written,
             }),
-            Order::Save(layer) => O::Save(wire::OrderSave { layer: layer.0 }),
-            Order::Bring(layers) => O::Bring(wire::OrderBring {
+            Order::Save {
+                layer,
+                touched,
+                under,
+                small,
+            } => O::Save(wire::OrderSave {
+                layer: layer.0,
+                touched: touched.0.to_vec(),
+                under: under.into_iter().map(|layer| layer.0).collect(),
+                small,
+            }),
+            Order::Bring { layers, ahead } => O::Bring(wire::OrderBring {
                 layers: layers.into_iter().map(|layer| layer.0).collect(),
+                ahead,
             }),
             Order::Keep { point, state, seen } => O::Keep(wire::OrderKeep {
                 point: point.0,
@@ -316,8 +354,16 @@ impl TryFrom<wire::Ordered> for Order {
                 live: freeze.live.into(),
                 if_written: freeze.if_written,
             },
-            O::Save(save) => Order::Save(save.layer.into()),
-            O::Bring(bring) => Order::Bring(bring.layers.into_iter().map(Into::into).collect()),
+            O::Save(save) => Order::Save {
+                layer: save.layer.into(),
+                touched: Touched(save.touched.into()),
+                under: save.under.into_iter().map(Into::into).collect(),
+                small: save.small,
+            },
+            O::Bring(bring) => Order::Bring {
+                layers: bring.layers.into_iter().map(Into::into).collect(),
+                ahead: bring.ahead,
+            },
             O::Keep(keep) => Order::Keep {
                 point: keep.point.into(),
                 state: Saved(keep.state),
@@ -520,6 +566,11 @@ pub struct Heard {
     pub local: Option<Vec<LocalLayer>>,
     pub kept: BTreeSet<PointId>,
     pub saved: BTreeSet<MemoryLayerName>,
+    /// The layers of memory ordered brought whose every page the host module
+    /// knows, as the storage server said on this link: a machine may start
+    /// over them, whether or not all of them has come. A layer ordered brought
+    /// again, forgotten here, or whose bring failed, is not among them.
+    pub coming: BTreeSet<MemoryLayerName>,
     /// The volumes the storage server does not serve, each with its live
     /// layer: not in its store, which is new to it. Until they are dropped.
     pub behind: BTreeMap<VolumeName, LayerName>,
@@ -603,6 +654,7 @@ impl Heard {
         self.lets_go = false;
         self.pinned.clear();
         self.deletes_given_back.clear();
+        self.coming.clear();
     }
 }
 
@@ -713,8 +765,8 @@ impl Order {
             Order::Warm(_)
             | Order::WarmHeld(_)
             | Order::Freeze { .. }
-            | Order::Save(_)
-            | Order::Bring(_)
+            | Order::Save { .. }
+            | Order::Bring { .. }
             | Order::Keep { .. }
             | Order::Fetch { .. }
             | Order::Drop { .. }
@@ -761,8 +813,8 @@ impl Order {
             | Order::Unchain { .. }
             | Order::Delete(_) => true,
             Order::Freeze { .. }
-            | Order::Save(_)
-            | Order::Bring(_)
+            | Order::Save { .. }
+            | Order::Bring { .. }
             | Order::Grow { .. }
             | Order::KnownStore { .. }
             | Order::Forget(_)
@@ -776,34 +828,70 @@ impl Order {
     /// started again is not carrying out, and which skips a layer whole or
     /// held already.
     fn is_given_again(&self) -> bool {
-        self.is_repeatable() || matches!(self, Order::Save(_) | Order::Bring(_))
+        self.is_repeatable() || matches!(self, Order::Save { .. } | Order::Bring { .. })
     }
 
     /// Whether `other` is the same order, for the same thing.
     fn same(&self, other: &Order) -> bool {
         match (self, other) {
             (Order::Keep { point, .. }, Order::Keep { point: other, .. }) => point == other,
+            // Named by its layer alone, as the storage server names it.
+            (Order::Save { layer, .. }, Order::Save { layer: other, .. }) => layer == other,
             _ => self == other,
         }
     }
 
-    /// What is left of this order, as it was sent, in `waiting`, an order
-    /// that still waits for its answer: the same order, or a bring of the
-    /// layers of it that are not here yet (one answered in part as each
-    /// layer comes). None when `waiting` is nothing of it.
-    fn left_in(&self, waiting: &Order) -> Option<Order> {
-        match (self, waiting) {
-            (Order::Bring(sent), Order::Bring(left))
-                if !left.is_empty() && left.iter().all(|layer| sent.contains(layer)) =>
-            {
-                Some(waiting.clone())
-            }
-            _ => waiting.same(self).then(|| self.clone()),
+    /// Whether this order, not answered yet, is what is left of `sent`: the
+    /// same, or a bring of some of its layers, the others answered already.
+    fn left_of(&self, sent: &Order) -> bool {
+        match (self, sent) {
+            (
+                Order::Bring {
+                    layers: left,
+                    ahead,
+                },
+                Order::Bring {
+                    layers,
+                    ahead: sent,
+                },
+            ) => ahead == sent && left.iter().all(|layer| layers.contains(layer)),
+            _ => self.same(sent),
         }
+    }
+
+    /// Takes `layers` out of a bring: whether none is left of it. Any other
+    /// order stays as it is.
+    fn no_more_of(&mut self, layers: &[MemoryLayerName]) -> bool {
+        match self {
+            Order::Bring { layers: left, .. } => {
+                left.retain(|layer| !layers.contains(layer));
+                left.is_empty()
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether this is a save of any of `layers`.
+    pub fn saves(&self, layers: &[MemoryLayerName]) -> bool {
+        matches!(self, Order::Save { layer, .. } if layers.contains(layer))
+    }
+
+    /// Whether this is a bring of any of `layers`.
+    pub fn brings(&self, layers: &[MemoryLayerName]) -> bool {
+        matches!(self, Order::Bring { layers: brought, .. }
+            if brought.iter().any(|layer| layers.contains(layer)))
     }
 }
 
 impl Hearing {
+    /// `layer` is to come anew: what was said of it is of one that is forgotten
+    /// since.
+    pub fn comes_anew(&self, layer: &MemoryLayerName) {
+        self.change(|heard| {
+            heard.coming.remove(layer);
+        });
+    }
+
     /// `layer` is written to the pool by one more make of this worker's
     /// program from now on.
     pub fn writes(&self, layer: AnyLayer) {
@@ -1172,7 +1260,11 @@ impl Hearing {
             .unanswered
             .lock()
             .expect("the unanswered orders are not poisoned");
-        unanswered.retain(|waiting| !waiting.same(order));
+        unanswered.retain_mut(|waiting| match order {
+            // One word answers every bring of a layer: the last waits for it.
+            Order::Bring { layers, .. } => !waiting.no_more_of(layers),
+            _ => !waiting.same(order),
+        });
         unanswered.push(order.clone());
     }
 
@@ -1236,9 +1328,28 @@ impl Hearing {
         self.answered(|waiting| cut.iter().any(|order| waiting.same(order)));
     }
 
-    /// What is left of the orders of `sent` that are not answered yet: of a
-    /// bring answered in part, the layers not here yet. Each waiting order is
-    /// the rest of one sent order at most.
+    /// Forgets what was heard of earlier brings of `layers`, which are ordered
+    /// brought again, or are forgotten here.
+    fn forget_brings(&self, layers: &[MemoryLayerName]) {
+        self.change(|heard| {
+            heard.coming.retain(|layer| !layers.contains(layer));
+            heard.failed.retain(|(order, _)| !order.brings(layers));
+        });
+    }
+
+    /// The host module has just forgotten `layer`: no bring of it is waited
+    /// for any more. To be said before anyone may order it brought anew: that
+    /// bring counts.
+    pub fn forgotten(&self, layer: &MemoryLayerName) {
+        let layer = std::slice::from_ref(layer);
+        self.answered(|order| order.no_more_of(layer));
+        self.forget_brings(layer);
+    }
+
+    /// The orders of `sent` that are not answered yet, a bring with the layers
+    /// that are not: each of them is answered by itself. Each once, where it
+    /// was sent last: a layer brought at every wake of a machine was sent in
+    /// many.
     fn still_unanswered(
         &self,
         sent: &[(Order, Option<virtax_program::TraceContext>)],
@@ -1247,38 +1358,17 @@ impl Hearing {
             .unanswered
             .lock()
             .expect("the unanswered orders are not poisoned");
-        // Each waiting order is given once, as the rest of one order sent:
-        // first every order still waiting as it was sent, then a bring
-        // answered in part for each sent bring that has none yet.
-        let mut used = vec![false; unanswered.len()];
-        let mut rest: Vec<Option<Order>> = sent
-            .iter()
-            .map(|(order, _)| {
-                let at = unanswered
-                    .iter()
-                    .enumerate()
-                    .position(|(at, waiting)| !used[at] && waiting.same(order))?;
-                used[at] = true;
-                Some(order.clone())
-            })
-            .collect();
-        for ((order, _), found) in sent.iter().zip(rest.iter_mut()) {
-            if found.is_some() {
-                continue;
-            }
-            let at = unanswered
-                .iter()
-                .enumerate()
-                .position(|(at, waiting)| !used[at] && order.left_in(waiting).is_some());
-            if let Some(at) = at {
-                used[at] = true;
-                *found = order.left_in(&unanswered[at]);
+        let mut found: Vec<(Order, Option<virtax_program::TraceContext>)> = Vec::new();
+        for (order, trace) in sent.iter().rev() {
+            let left = unanswered.iter().find(|waiting| {
+                waiting.left_of(order) && !found.iter().any(|(given, _)| given.same(waiting))
+            });
+            if let Some(left) = left {
+                found.push((left.clone(), trace.clone()));
             }
         }
-        sent.iter()
-            .zip(rest)
-            .filter_map(|((_, trace), rest)| rest.map(|rest| (rest, trace.clone())))
-            .collect()
+        found.reverse();
+        found
     }
 
     pub fn take_local(&self) -> Option<Vec<LocalLayer>> {
@@ -1368,9 +1458,9 @@ impl Link {
                 heard.fetched.remove(point);
                 heard.seen.remove(point);
             }),
+            Order::Bring { layers, .. } => self.heard.forget_brings(layers),
             Order::Freeze { .. }
-            | Order::Save(_)
-            | Order::Bring(_)
+            | Order::Save { .. }
             | Order::Keep { .. }
             | Order::Grow { .. }
             | Order::KnownStore { .. }
@@ -1447,6 +1537,9 @@ async fn talk<C: Cluster>(
                     order = orders.recv() => {
                         let Some((order, trace)) = order else { return };
                         if order.is_answered() {
+                            // Nor is one kept that was answered: a conversation
+                            // lasts as long as its storage server runs.
+                            in_flight = heard.still_unanswered(&in_flight);
                             in_flight.retain(|(waiting, _)| !waiting.same(&order));
                             in_flight.push((order.clone(), trace.clone()));
                         }
@@ -1697,6 +1790,13 @@ async fn hear<C: Cluster>(
                         why = failed.why,
                         "the storage server says an order failed"
                     );
+                    // Of a bring of several layers, those that failed: the
+                    // others are still on their way. Before the failure is
+                    // told, which one waiter alone hears: the others find that
+                    // nothing brings the layer any more.
+                    if let Order::Bring { layers, .. } = &order {
+                        heard.answered(|waiting| waiting.no_more_of(layers));
+                    }
                     let answered = order.clone();
                     if let Order::Drop { volume, .. } = &answered {
                         heard.was_unused_drop(volume);
@@ -1719,9 +1819,16 @@ async fn hear<C: Cluster>(
                                 heard.give_up_refused.insert(volume.clone());
                             }
                         }
+                        if let Order::Bring { layers, .. } = &order {
+                            heard.coming.retain(|layer| !layers.contains(layer));
+                        }
                         heard.failed.push((order, failed.why));
                     });
-                    heard.answered(|waiting| waiting.same(&answered));
+                    // Any other only after it: whoever finds that it is
+                    // answered finds what became of it.
+                    if !matches!(answered, Order::Bring { .. }) {
+                        heard.answered(|waiting| waiting.same(&answered));
+                    }
                 }
                 _ if unknown => {
                     let releases = heard.unanswered(&|order| matches!(order, Order::Release(_)));
@@ -1989,6 +2096,15 @@ async fn hear<C: Cluster>(
                     );
                 }
                 T::Waiting(waiting) => told_waiting(cluster, waiting).await,
+                T::Coming(coming) => {
+                    tracing::info!(
+                        layer = coming.layer,
+                        "told coming: a machine may start over the layer of memory"
+                    );
+                    heard.change(|heard| {
+                        heard.coming.insert(MemoryLayerName::from(coming.layer));
+                    });
+                }
                 T::Saving(saving) => heard.change(|heard| {
                     heard.saving.insert(
                         MemoryLayerName::from(saving.layer),
@@ -2216,22 +2332,14 @@ async fn hear<C: Cluster>(
                                 layer: AnyLayer::Memory(whole),
                                 ..
                             } => {
-                                heard.answered(
-                                    |order| matches!(order, Order::Save(layer) if layer == whole),
-                                );
+                                heard.answered(|order| order.saves(std::slice::from_ref(whole)));
                                 heard.change(|heard| {
                                     heard.saved.insert(whole.clone());
                                     heard.saving.remove(whole);
                                 });
                             }
                             Change::Here { layer: here, .. } => {
-                                heard.answered(|order| match order {
-                                    Order::Bring(layers) => {
-                                        layers.retain(|layer| layer != here);
-                                        layers.is_empty()
-                                    }
-                                    _ => false,
-                                })
+                                heard.answered(|order| order.no_more_of(std::slice::from_ref(here)))
                             }
                             Change::GivenBack {
                                 segments,
@@ -2452,6 +2560,7 @@ fn change(told: wire::told::Told, node: &NodeName) -> Option<Change> {
         | T::Empty(_)
         | T::Waiting(_)
         | T::Saving(_)
+        | T::Coming(_)
         | T::Released(_)
         | T::Resumed(_)
         | T::Followed(_)
@@ -2813,6 +2922,8 @@ pub async fn answer<C: Cluster>(cluster: &C, asked: wire::Asked) -> wire::Answer
 mod answer_tests;
 #[cfg(test)]
 mod bring_again_tests;
+#[cfg(test)]
+mod brings_tests;
 #[cfg(test)]
 mod dropped_tests;
 #[cfg(test)]

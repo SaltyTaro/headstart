@@ -2,10 +2,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 
+use virtax_pool::{Class, class, in_background};
+
 use super::EngineError;
 use super::cluster::{AnyLayer, NodeName, PoolName, Segment, Use};
 use super::format::{BLOCK, BLOCK_U64, PIECE, SegmentHeader, SegmentKind};
-use super::pool::{LetGo, PoolFailure, PoolIo};
+use super::pool::{A_DISKS_WRITES, LetGo, PoolFailure, PoolIo};
 
 #[derive(Clone)]
 pub struct PoolPlace {
@@ -133,6 +135,44 @@ pub struct Found {
     pub held_here: usize,
     pub held_elsewhere: usize,
     pub sealed: usize,
+    /// The first bytes of the layer's map, memory or state, where they were
+    /// read with the header of the segment it begins in ([`Behind`]).
+    pub begins: Option<Vec<u8>>,
+}
+
+/// How many bytes behind the header of a segment are read with it, where a
+/// layer's map, memory or state likely begins: a pool far away takes as long
+/// for them as for the header, and would be asked, and waited for, once more.
+/// Places are granted in order, so that is one of the first or of the last
+/// [`Behind::PLACES`] the layer has; none, for a caller that needs them not.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Behind {
+    pub bytes: usize,
+    /// The headers of the layer's other segments are read as background work:
+    /// whoever looks for the layer goes on without them.
+    pub others_later: bool,
+}
+
+impl Behind {
+    const PLACES: usize = 2;
+
+    /// What to read of the segment at `place` of a layer's `places`, which
+    /// are in the pool's order.
+    fn at(self, place: usize, places: usize, segment: u64) -> usize {
+        let likely = place < Self::PLACES || place + Self::PLACES >= places;
+        match likely {
+            true => self.bytes.min(segment as usize - BLOCK),
+            false => 0,
+        }
+    }
+
+    /// How soon the header is needed that is read with so many `bytes`.
+    fn class(self, bytes: usize) -> Class {
+        match self.others_later && bytes == 0 {
+            true => Class::Background,
+            false => class(),
+        }
+    }
 }
 
 impl Pools {
@@ -281,6 +321,13 @@ impl Pools {
             .max()
     }
 
+    /// Whether every pool is farther away than a disk, as it wants more
+    /// writes on their way to it.
+    pub fn are_far(&self) -> bool {
+        let far = |pool: &Arc<dyn PoolIo>| pool.writes_in_flight() > A_DISKS_WRITES;
+        !self.pools.is_empty() && self.pools.values().all(far)
+    }
+
     /// Each pool volume, by name.
     pub fn each(&self) -> impl Iterator<Item = (&PoolName, &Arc<dyn PoolIo>)> {
         self.pools.iter()
@@ -411,7 +458,20 @@ impl Pools {
     /// What the pool holds of `layer`, refusing a layer one of whose sealed
     /// places holds another layer.
     pub fn find(&self, layer: &AnyLayer, segments: &[Segment]) -> Result<Found, EngineError> {
-        let found = self.find_all(layer, segments)?;
+        self.find_saying(layer, segments, Behind::default(), &mut |_, _, _| {})
+    }
+
+    /// As [`Pools::find`], saying each place of the layer as it is found, with
+    /// its header and what was read `behind` it, while the headers of others
+    /// are still on their way.
+    pub fn find_saying(
+        &self,
+        layer: &AnyLayer,
+        segments: &[Segment],
+        behind: Behind,
+        found_one: &mut dyn FnMut(&SegmentHeader, &PoolPlace, &[u8]),
+    ) -> Result<Found, EngineError> {
+        let found = self.find_all_saying(layer, segments, behind, found_one)?;
         found.refuse_overwritten(layer)?;
         found.refuse_checkpoint_twice(layer)?;
         Ok(found)
@@ -428,7 +488,7 @@ impl Pools {
         layer: &AnyLayer,
         segments: &[Segment],
     ) -> Result<(Found, Vec<super::layer::Settled>), EngineError> {
-        let mut found = self.find_all(layer, segments)?;
+        let mut found = self.find_all(layer, segments, Behind::default())?;
         found.refuse_overwritten(layer)?;
         let settled = super::layer::settle_checkpoint_slots(&mut found, self.segment, layer)?;
         Ok((found, settled))
@@ -437,11 +497,27 @@ impl Pools {
     /// What the pool holds of `layer`, with any sealed place that holds
     /// another layer named in `overwritten` rather than refused: a whole
     /// disk layer refuses only if its map reaches such a place.
-    pub fn find_all(&self, layer: &AnyLayer, segments: &[Segment]) -> Result<Found, EngineError> {
-        let mine: Vec<&Segment> = segments
+    pub fn find_all(
+        &self,
+        layer: &AnyLayer,
+        segments: &[Segment],
+        behind: Behind,
+    ) -> Result<Found, EngineError> {
+        self.find_all_saying(layer, segments, behind, &mut |_, _, _| {})
+    }
+
+    fn find_all_saying(
+        &self,
+        layer: &AnyLayer,
+        segments: &[Segment],
+        behind: Behind,
+        found_one: &mut dyn FnMut(&SegmentHeader, &PoolPlace, &[u8]),
+    ) -> Result<Found, EngineError> {
+        let mut mine: Vec<&Segment> = segments
             .iter()
             .filter(|segment| segment.layer() == Some(layer))
             .collect();
+        mine.sort_by(|one, other| (&one.on, one.at).cmp(&(&other.on, other.at)));
         let (sender, receiver) = mpsc::channel();
         let mut found = Found::default();
         let mut asked = 0;
@@ -455,7 +531,7 @@ impl Pools {
             .filter(|segment| matches!(segment.usage, Use::Sealed { .. }))
             .map(|segment| (segment.on.to_string(), segment.at))
             .collect();
-        for segment in &mine {
+        for (nth, segment) in mine.iter().enumerate() {
             match &segment.usage {
                 Use::Held { by, .. } if *by == self.node => found.held_here += 1,
                 Use::Held { .. } => found.held_elsewhere += 1,
@@ -465,22 +541,36 @@ impl Pools {
             let place = self.place(segment)?;
             let sender = sender.clone();
             let reading = place.clone();
-            place.pool.read_then(
-                place.at,
-                BLOCK,
-                Box::new(move |read| {
-                    let _ = sender.send((reading, read));
-                }),
-            );
+            let more = behind.at(nth, mine.len(), self.segment);
+            let len = BLOCK + more;
+            let answer = Box::new(move |read| {
+                let _ = sender.send((reading, len, read));
+            });
+            match behind.class(more) {
+                Class::Waited => place.pool.read_then(place.at, len, answer),
+                Class::Background => {
+                    in_background(|| place.pool.read_then(place.at, len, answer));
+                }
+            }
             asked += 1;
         }
         drop(sender);
         for _ in 0..asked {
-            let (place, read) = receiver
+            let (place, len, read) = receiver
                 .recv()
                 .map_err(|_| PoolFailure("a read of a segment header was dropped".to_owned()))?;
-            let block = read?;
-            let header = match SegmentHeader::decode(&block) {
+            let read = match read {
+                // What lies behind the header may not read where that does.
+                Err(failure) if len > BLOCK => {
+                    tracing::warn!(%layer, ?place, %failure, "a segment's header does not read with what lies behind it: it is read alone");
+                    let mut block = vec![0; BLOCK];
+                    place.pool.read(place.at, &mut block)?;
+                    block
+                }
+                read => read?,
+            };
+            let (block, behind) = read.split_at(BLOCK.min(read.len()));
+            let header = match SegmentHeader::decode(block) {
                 Ok(header) => header,
                 Err(error) => {
                     tracing::debug!(%layer, ?place, %error, "a segment of the layer has no header of it yet");
@@ -521,6 +611,14 @@ impl Pools {
                         header.segment, self.segment
                     ),
                 ));
+            }
+            found_one(&header, &place, behind);
+            let begins = match header.kind {
+                SegmentKind::Map | SegmentKind::Memory | SegmentKind::State => header.ordinal == 0,
+                SegmentKind::Log | SegmentKind::Checkpoint => false,
+            };
+            if begins && !behind.is_empty() {
+                found.begins = Some(behind.to_vec());
             }
             match header.kind {
                 SegmentKind::Log => {

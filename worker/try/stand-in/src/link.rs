@@ -38,9 +38,13 @@ impl From<Order> for wire::Ordered {
                     live: live.0,
                     if_written: false,
                 }),
-                Order::Save(layer) => O::Save(wire::OrderSave { layer: layer.0 }),
+                Order::Save(layer) => O::Save(wire::OrderSave {
+                    layer: layer.0,
+                    ..Default::default()
+                }),
                 Order::Bring(layers) => O::Bring(wire::OrderBring {
                     layers: layers.into_iter().map(|layer| layer.0).collect(),
+                    ahead: false,
                 }),
                 Order::Keep { point, state } => O::Keep(wire::OrderKeep {
                     point: point.0,
@@ -269,6 +273,7 @@ fn change(told: wire::told::Told) -> Option<Change> {
         | T::Released(_)
         | T::Waiting(_)
         | T::Saving(_)
+        | T::Coming(_)
         | T::Resumed(_)
         | T::Followed(_)
         | T::Behind(_)

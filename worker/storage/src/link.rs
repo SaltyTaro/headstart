@@ -52,6 +52,9 @@ struct Said {
     /// until forgotten here.
     empty: BTreeSet<LayerName>,
     here: HashSet<MemoryLayerName>,
+    /// The layers of memory being brought whose pages the host module knows:
+    /// a machine may start over them.
+    coming: HashSet<MemoryLayerName>,
     saving: HashMap<MemoryLayerName, (u64, u64)>,
     given_back: HashMap<AnyLayer, BTreeSet<(PoolName, u64)>>,
     released: BTreeMap<VolumeName, crate::engine::Released>,
@@ -169,11 +172,15 @@ impl Said {
                 }
                 self.whole.insert(layer.clone(), of.clone());
             }
-            Told::Here(layer) if heard => {
-                self.here.remove(layer);
+            Told::Coming(layer) => {
+                self.coming.insert(layer.clone());
             }
             Told::Here(layer) => {
-                self.here.insert(layer.clone());
+                self.coming.remove(layer);
+                match heard {
+                    true => self.here.remove(layer),
+                    false => self.here.insert(layer.clone()),
+                };
             }
             Told::GivenBack {
                 layer: AnyLayer::Disk(_),
@@ -222,6 +229,7 @@ impl Said {
             layer: layer.clone(),
             of: of.clone(),
         });
+        let coming = self.coming.iter().cloned().map(Told::Coming);
         let here = self.here.iter().cloned().map(Told::Here);
         let empty =
             (!self.empty.is_empty()).then(|| Told::Empty(self.empty.iter().cloned().collect()));
@@ -295,6 +303,7 @@ impl Said {
             .chain(given_back)
             .chain(whole)
             .chain(empty)
+            .chain(coming)
             .chain(here)
             .chain(saving)
             .chain(kept)
@@ -511,6 +520,7 @@ impl Link {
             match layer {
                 AnyLayer::Memory(memory) => {
                     state.said.here.remove(memory);
+                    state.said.coming.remove(memory);
                 }
                 AnyLayer::State(point) => {
                     state.said.kept.remove(point);
@@ -522,6 +532,12 @@ impl Link {
             state.said.whole.remove(layer);
             state.said.given_back.remove(layer);
         }
+    }
+
+    /// `layer` is not being brought any more: a worker opening the link again
+    /// is not told that it is coming.
+    pub fn not_coming(&self, layer: &MemoryLayerName) {
+        self.state().said.coming.remove(layer);
     }
 
     /// Forgets what was told of `layers`' pins, unpinned: a worker opening

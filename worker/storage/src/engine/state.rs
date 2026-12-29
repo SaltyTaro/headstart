@@ -9,10 +9,16 @@ use super::cluster::{AnyLayer, PointId, SeenFile, Told};
 use super::engine::Engine;
 use super::format::{AssetsPart, BLOCK, BLOCK_U64, SegmentKind, StateHeader, data_crc, tag};
 use super::pin::Said;
-use super::place::{PoolPlace, Stream, flush_all};
+use super::place::{Behind, PoolPlace, Stream, flush_all};
 use super::store::escaped;
 
 const MAX_STATE: u64 = 1 << 30;
+/// The state of a machine with few processors is read whole with the header of
+/// its segment.
+const STATE_BEHIND: Behind = Behind {
+    bytes: (128 << 10) - BLOCK,
+    others_later: false,
+};
 const TRIES: u32 = 3;
 
 impl Engine {
@@ -169,8 +175,11 @@ impl Engine {
             Some((state, header)) => (state, header, None),
             None => {
                 let segments = self.shared.cluster.state(point)?;
-                let found = self.shared.find(&any, &segments)?;
-                let (state, header) = self.read_state_with(point, &found.state)?;
+                let found =
+                    self.shared
+                        .find_saying(&any, &segments, STATE_BEHIND, &mut |_, _, _| {})?;
+                let begins = found.begins.as_deref();
+                let (state, header) = self.read_state_with(point, &found.state, begins)?;
                 (state, header, Some(found.state))
             }
         };
@@ -329,7 +338,8 @@ impl Engine {
                 lacks: need,
             });
         }
-        let (state, header) = virtax_pool::in_background(|| self.read_state_with(point, &places))?;
+        let (state, header) =
+            virtax_pool::in_background(|| self.read_state_with(point, &places, None))?;
         if let Some(part) = header.assets
             && self.assets_here(point, &part)?.is_none()
         {
@@ -376,7 +386,7 @@ impl Engine {
         point: &PointId,
         places: &BTreeMap<u32, PoolPlace>,
     ) -> Result<Vec<u8>, EngineError> {
-        Ok(self.read_state_with(point, places)?.0)
+        Ok(self.read_state_with(point, places, None)?.0)
     }
 
     fn read_state_header(
@@ -390,28 +400,46 @@ impl Engine {
         }
         let mut head = vec![0; BLOCK];
         self.state_layout().read(places, 0, &mut head)?;
-        let header = StateHeader::decode(&head).map_err(|_| not_whole())?;
-        if header.tag != tag(point.as_str()) || header.len > MAX_STATE {
-            return Err(not_whole());
-        }
-        Ok(header)
+        Self::state_header(point, &head)
     }
 
+    /// The header of `point`'s state, which `head` is.
+    fn state_header(point: &PointId, head: &[u8]) -> Result<StateHeader, EngineError> {
+        StateHeader::decode(head)
+            .ok()
+            .filter(|header| header.tag == tag(point.as_str()) && header.len <= MAX_STATE)
+            .ok_or_else(|| EngineError::NotWhole(AnyLayer::State(point.clone())))
+    }
+
+    /// The state of `point`, kept in `places`; what it `begins` with is not
+    /// read again.
     fn read_state_with(
         &self,
         point: &PointId,
         places: &BTreeMap<u32, PoolPlace>,
+        begins: Option<&[u8]>,
     ) -> Result<(Vec<u8>, StateHeader), EngineError> {
         let any = AnyLayer::State(point.clone());
         let not_whole = || EngineError::NotWhole(any.clone());
-        let header = self.read_state_header(point, places)?;
+        let (head, behind) = begins
+            .and_then(|begins| begins.split_at_checked(BLOCK))
+            .unwrap_or_default();
+        let header = match head.is_empty() {
+            true => self.read_state_header(point, places)?,
+            false => Self::state_header(point, head)?,
+        };
         let layout = self.state_layout();
         let wanted = layout.segments_for(BLOCK_U64 + header.len);
         if (0..wanted).any(|ordinal| !places.contains_key(&ordinal)) {
             return Err(not_whole());
         }
         let mut state = vec![0; header.len.next_multiple_of(BLOCK_U64) as usize];
-        layout.read(places, BLOCK_U64, &mut state)?;
+        let had = behind.len().min(state.len());
+        let (there, rest) = state.split_at_mut(had);
+        there.copy_from_slice(&behind[..had]);
+        if !rest.is_empty() {
+            layout.read(places, BLOCK_U64 + had as u64, rest)?;
+        }
         state.truncate(header.len as usize);
         if data_crc(&state) != header.crc {
             return Err(EngineError::Corrupt(

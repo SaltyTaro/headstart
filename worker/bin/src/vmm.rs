@@ -121,6 +121,13 @@ pub trait Processes: Send + Sync + 'static {
         within: Duration,
     ) -> impl Future<Output = anyhow::Result<()>> + Send;
 
+    /// How long processors have worked so far for the vmm listening on
+    /// `socket`, as its machine's processors among them.
+    fn worked(&self, socket: &Path) -> anyhow::Result<Duration> {
+        let _ = socket;
+        Ok(Duration::ZERO)
+    }
+
     fn make_tap(&self, tap: &str) -> anyhow::Result<()>;
 
     fn remove_tap(&self, tap: &str);
@@ -191,6 +198,12 @@ impl Processes for Program {
         end(socket, within).await
     }
 
+    fn worked(&self, socket: &Path) -> anyhow::Result<Duration> {
+        let stat = format!("/proc/{}/stat", peer(socket)?);
+        let said = std::fs::read_to_string(&stat)?;
+        worked(&said).with_context(|| format!("{stat} says {said:?}"))
+    }
+
     fn make_tap(&self, tap: &str) -> anyhow::Result<()> {
         make_tap(tap)
     }
@@ -230,6 +243,17 @@ fn peer(socket: &Path) -> anyhow::Result<nix::unistd::Pid> {
     let credentials =
         nix::sys::socket::getsockopt(&stream, nix::sys::socket::sockopt::PeerCredentials)?;
     Ok(nix::unistd::Pid::from_raw(credentials.pid()))
+}
+
+/// How long processors have worked for a process, as its `/proc/PID/stat`
+/// says: the 14th and the 15th field, in hundredths of a second whatever the
+/// kernel's own clock is. What a machine's processors did is in the 14th.
+fn worked(stat: &str) -> Option<Duration> {
+    // The second field is the program's name, which may have anything in it.
+    let (_, after_name) = stat.rsplit_once(')')?;
+    let mut fields = after_name.split_ascii_whitespace().skip(11);
+    let mut ticks = || fields.next()?.parse::<u64>().ok();
+    Some(Duration::from_millis(10 * (ticks()? + ticks()?)))
 }
 
 async fn end(socket: &Path, within: Duration) -> anyhow::Result<()> {
@@ -310,5 +334,15 @@ mod tests {
         assert_ne!(one, tap_name("vx", "m2", "eth0"));
         assert_eq!(one.len(), 10);
         assert_eq!(tap_name("virtax-x", "m1", "eth0").len(), 15);
+    }
+
+    /// Whatever the program is called.
+    #[test]
+    fn how_long_processors_worked_for_a_process_is_read() {
+        let stat = "7 (a (b) 1 2) S 1 7 7 0 -1 4194304 9 0 0 0 250 51 4 4 20 0 9 0 1 2 3";
+        assert_eq!(worked(stat), Some(Duration::from_millis(3010)));
+        assert_eq!(worked("7 (a) S 1 7"), None);
+        let own = std::fs::read_to_string("/proc/self/stat").unwrap();
+        assert!(worked(&own).is_some(), "{own}");
     }
 }

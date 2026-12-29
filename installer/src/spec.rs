@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use virtax_cluster::Overcommit;
-use virtax_cluster::configuration::{MoveConnections, MoveReader, MoveWay, PutAway, Size};
+use virtax_cluster::configuration::{
+    MoveConnections, MoveReader, MoveWay, PutAway, Size, StartWay,
+};
 use virtax_fabric_endpoint::{Block, Endpoint, Judged, Number, Said};
 
 pub const DEFAULT_RELEASE_URL: &str = "https://storage.googleapis.com/virtax-releases";
@@ -318,6 +320,9 @@ pub struct WorkerNode {
     pub longest: Option<u32>,
     /// How machines move away from this worker: `"straight"` (live rounds, default) or `"pool"`
     pub move_way: Option<MoveWay>,
+    /// When a machine that wakes, or is made from a point, runs on this worker: `"ahead"` of
+    /// its memory, which comes while it runs (default), or once the `"whole"` of it is here
+    pub start_way: Option<StartWay>,
     /// How a moving machine's memory is read: `"mapping"` or `"module"`; `"mapping"` unless
     /// given, and `"module"` unless given when `put_away` is set (which refuses `"mapping"`)
     pub move_reader: Option<MoveReader>,

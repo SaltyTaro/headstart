@@ -6,7 +6,7 @@ const SIZE: u64 = 32 * MIB;
 /// empty, as an idle machine's hibernations leave them) and a live one,
 /// made on `engine` and dropped from it, as a hibernation drops it: a warm
 /// then opens every frozen layer from the pool.
-fn dropped_chain(place: &Place, engine: &Engine, name: &str, frozen: usize) {
+pub(super) fn dropped_chain(place: &Place, engine: &Engine, name: &str, frozen: usize) {
     let volume = VolumeName::from(name);
     let names: Vec<String> = (0..=frozen).map(|at| format!("{name}-{at}")).collect();
     place
@@ -30,7 +30,7 @@ fn dropped_chain(place: &Place, engine: &Engine, name: &str, frozen: usize) {
     engine.drop_volume(&volume).expect("a drop");
 }
 
-fn reads_its_first_block(disk: &Disk, frozen: usize) {
+pub(super) fn reads_its_first_block(disk: &Disk, frozen: usize) {
     let mut first = vec![0u8; 4096];
     disk.read(0, &mut first).expect("a read");
     assert_eq!(
@@ -116,11 +116,13 @@ fn a_warm_read_ahead_tells_keeps_and_fails_as_one_read_at_each_turn() {
 }
 
 /// A warm of a long chain holds one chunk of layers read ahead at a time:
-/// all 16 of the first, and each later chunk its own, given back between.
+/// all 16 of the first, and each later chunk its own, given back between. How
+/// long a chunk is depends on the pool: here it is said.
 #[test]
 fn a_long_chain_is_read_ahead_a_chunk_at_a_time() {
     let place = Place::small();
     let engine = place.worker("worker-0");
+    engine.read_ahead_at_most(16);
     dropped_chain(&place, &engine, "v", 40);
     let disk = engine.warm(&VolumeName::from("v")).expect("a warm");
     reads_its_first_block(&disk, 40);

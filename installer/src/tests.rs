@@ -1,6 +1,6 @@
 use tempfile::TempDir;
 use virtax_cluster::configuration::{
-    Account, Issuer, MoveConnections, MoveReader, MoveWay, PutAway, Seconds, Size, Span,
+    Account, Issuer, MoveConnections, MoveReader, MoveWay, PutAway, Seconds, Size, Span, StartWay,
     UsageReports,
 };
 use virtax_cluster::{Configuration, Overcommit};
@@ -491,6 +491,7 @@ overcommit = 3.5
 put_away = { file = "/var/lib/virtax/put-away", size = "64GiB", keep = "96GiB" }
 longest = 12
 move_way = "pool"
+start_way = "whole"
 move_reader = "module"
 move_self_check = false
 scratch = "/mnt/nvme/scratch"
@@ -520,6 +521,7 @@ at = "10.0.0.3"
 outside = "ens3"
 overcommit = "disabled"
 move_way = "straight"
+start_way = "ahead"
 move_connections = "shared"
 
 [worker.storage.target]
@@ -549,6 +551,7 @@ nguid = "00000000-0000-4000-8000-0000000000aa"
     );
     assert_eq!(w0_cfg.own.longest, Some(12));
     assert_eq!(w0_cfg.own.move_way, MoveWay::Pool);
+    assert_eq!(w0_cfg.own.start_way, StartWay::Whole);
     assert_eq!(w0_cfg.own.move_connections, MoveConnections::Each);
     assert_eq!(w0_cfg.own.move_reader, Some(MoveReader::Module));
     assert!(!w0_cfg.own.move_self_check);
@@ -584,6 +587,7 @@ nguid = "00000000-0000-4000-8000-0000000000aa"
         toml::from_str(&rendered.workers[1].worker_toml).expect("valid worker-1.toml");
     assert_eq!(w1_cfg.own.overcommit, Overcommit::Disabled);
     assert_eq!(w1_cfg.own.move_way, MoveWay::Straight);
+    assert_eq!(w1_cfg.own.start_way, StartWay::Ahead);
     assert_eq!(w1_cfg.own.move_connections, MoveConnections::Shared);
     assert!(rendered.workers[1].worker_env.contains("--outside ens3"));
 }
@@ -955,6 +959,7 @@ size = "32GiB"
     for key in [
         "move_connections",
         "move_way",
+        "start_way",
         "move_reader",
         "move_self_check",
         "put_away",
@@ -967,6 +972,7 @@ size = "32GiB"
     let config: Configuration = toml::from_str(text).expect("valid worker-0.toml");
     assert_eq!(config.own.move_connections, MoveConnections::Each);
     assert_eq!(config.own.move_way, MoveWay::Straight);
+    assert_eq!(config.own.start_way, StartWay::Ahead);
     assert_eq!(config.own.move_reader(), Ok(MoveReader::Mapping));
     assert_eq!(config.own.move_self_check(), Ok(false));
     assert_eq!(config.own.put_away, None);

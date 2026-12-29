@@ -344,6 +344,11 @@ spare = 2
 #   - "straight" (default): live migration sending memory pages in rounds while running.
 #   - "pool": pause and hand over through the shared storage pool with no rounds.
 # move_way = "straight"
+# Optional: when a machine that wakes, or is made from a snapshot, runs on this worker:
+#   - "ahead" (default): as soon as it is known which pages its memory has; the pages come
+#     from the storage pool while it runs, those it waits for first.
+#   - "whole": once all of its memory is here.
+# start_way = "ahead"
 # Optional: how a move's calls reach the worker the machine moves to:
 #   - "each" (default): a connection of its own for each call.
 #   - "shared": every call on one connection.
